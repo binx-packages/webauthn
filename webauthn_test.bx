@@ -1,0 +1,815 @@
+/*
+  webauthn_test.bx: both ceremonies with an authenticator made here (its
+  keys, its signatures), what's sent to the page, and attacks: another
+  page, another site, a replayed answer, an altered signature, someone
+  else's passkey, a copied one.
+*/
+
+import cbor
+import crypto
+import json
+import jsonvalue
+import time
+import webauthn
+import x509
+
+let USER = "marie-0001"
+
+private fn site() -> webauthn.Site {
+  webauthn.Site(id: "shop.example", name: "Shop", origins: ["https://shop.example", "https://login.shop.example:8443"])
+}
+
+private fn marie() -> webauthn.User {
+  webauthn.User(id: USER.to_bytes(), name: "marie@shop.example", display_name: "Marie")
+}
+
+// ================================================================ an authenticator
+
+/*
+  What it answers; every part can be made wrong. `extra` goes at the end of
+  the client data's JSON, `tail` after the authenticator data.
+*/
+type Device {
+  key: x509.PrivateKey
+  id: Bytes = "passkey-0001".to_bytes()
+  algorithm: Int = -7
+  cose: Bytes = "".to_bytes()
+  rp: String = "shop.example"
+  origin: String = "https://shop.example"
+  kind: String = ""
+  challenge: String = ""
+  extra: String = ""
+  flags: Int = 0x05
+  count: Int = 1
+  tail: Bytes = "".to_bytes()
+  outer: String = ""
+  handle: String = ""
+  named: Bytes = "".to_bytes()
+}
+
+private fn bytes(list: List[Int]) -> Bytes {
+  Bytes.from_list(list) ?? "".to_bytes()
+}
+
+private fn four(n: Int) -> Bytes {
+  bytes([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255])
+}
+
+private fn cose_key(key: x509.PublicKey, algorithm: Int) -> Bytes! {
+  if key.kind == "p256" {
+    return cbor.map().int_at(1, 2).int_at(3, algorithm).int_at(-1, 1).bytes_at(-2, key.key.slice(1, 33)).bytes_at(-3, key.key.slice(33, 65)).done().encode()
+  }
+  if key.kind == "ed25519" {
+    return cbor.map().int_at(1, 1).int_at(3, algorithm).int_at(-1, 6).bytes_at(-2, key.key).done().encode()
+  }
+  let numbers = x509.der_items(x509.der(key.key)?.content)
+  cbor.map().int_at(1, 3).int_at(3, algorithm).bytes_at(-1, numbers[0].content.slice(1, numbers[0].content.len())).bytes_at(-2, numbers[1].content).done().encode()
+}
+
+private fn device() -> Device! {
+  let key = x509.generate_p256()
+  Device(key: key, cose: cose_key(key.public_key()?, -7)?)
+}
+
+private fn client_data(d: Device, kind: String, session: webauthn.Session) -> String {
+  let k = if d.kind == "" { kind } else { d.kind }
+  let c = if d.challenge == "" { session.challenge } else { d.challenge }
+  "\{\"type\":\"{k}\",\"challenge\":\"{c}\",\"origin\":\"{d.origin}\"{d.extra}\}"
+}
+
+private fn new_auth(d: Device) -> Bytes {
+  let n = d.id.len()
+  let attested = "0123456789abcdef".to_bytes() + bytes([n >> 8, n & 255]) + d.id + d.cose
+  crypto.sha256(d.rp.to_bytes()) + bytes([d.flags | 0x40]) + four(d.count) + attested + d.tail
+}
+
+private fn answer(d: Device, response: jsonvalue.Value) -> String {
+  let id = if d.named.len() > 0 { d.named } else { d.id }
+  let text = webauthn.to_text(id)
+  let v = jsonvalue.object().string("id", text).string("rawId", text).string("type", "public-key").value("response", response).done().encode()
+  "{v.slice(0, v.len() - 1)}{d.outer}\}"
+}
+
+// The answer to `register`, with no attestation.
+private fn created(d: Device, session: webauthn.Session) -> String {
+  attested(d, session, "none", cbor.empty_map())
+}
+
+private fn attested(d: Device, session: webauthn.Session, format: String, statement: cbor.Value) -> String {
+  let object = cbor.map().string("fmt", format).value("attStmt", statement).bytes("authData", new_auth(d)).done()
+  answer(d, jsonvalue.object().string("clientDataJSON", webauthn.to_text(client_data(d, "webauthn.create", session).to_bytes())).string("attestationObject", webauthn.to_text(object.encode())).value("transports", jsonvalue.strings(["internal", "hybrid", "internal"])).done())
+}
+
+// The answer to `sign_in`.
+private fn signed(d: Device, session: webauthn.Session) -> String! {
+  let client = client_data(d, "webauthn.get", session).to_bytes()
+  let auth = crypto.sha256(d.rp.to_bytes()) + bytes([d.flags]) + four(d.count) + d.tail
+  let signature = d.key.sign(auth + crypto.sha256(client))
+  signed_with(d, client, auth, signature)
+}
+
+private fn signed_with(d: Device, client: Bytes, auth: Bytes, signature: Bytes) -> String {
+  var r = jsonvalue.object().string("clientDataJSON", webauthn.to_text(client)).string("authenticatorData", webauthn.to_text(auth)).string("signature", webauthn.to_text(signature))
+  if d.handle != "" {
+    r = r.string("userHandle", webauthn.to_text(d.handle.to_bytes()))
+  }
+  answer(d, r.done())
+}
+
+private fn registered(d: Device) -> webauthn.Credential! {
+  let begin = site().register(marie(), [])
+  site().finish_registration(begin.session, created(d, begin.session))
+}
+
+// Why an answer is refused, or "ok".
+private fn registration(s: webauthn.Site, d: Device) -> String {
+  let begin = s.register(marie(), []) catch e {
+    return e.message
+  }
+  registration_of(s, begin.session, created(d, begin.session))
+}
+
+private fn registration_of(s: webauthn.Site, session: webauthn.Session, text: String) -> String {
+  match s.finish_registration(session, text) {
+    ok(_) -> "ok"
+    err(e) -> e.fields["reason"] ?? e.message
+  }
+}
+
+private fn sign_in(s: webauthn.Site, d: Device, c: webauthn.Credential) -> String! {
+  let begin = s.sign_in([c])
+  sign_in_of(s, begin.session, signed(d, begin.session)?, [c])
+}
+
+private fn sign_in_of(s: webauthn.Site, session: webauthn.Session, text: String, list: List[webauthn.Credential]) -> String {
+  match s.finish_sign_in(session, text, list) {
+    ok(_) -> "ok"
+    err(e) -> e.fields["reason"] ?? e.message
+  }
+}
+
+// ================================================================ both ceremonies
+
+fn test_registers_and_signs_in() -> ! {
+  let s = site()
+  var d = device()
+  d.outer = ",\"authenticatorAttachment\":\"platform\",\"clientExtensionResults\":\{\"credProps\":\{\"rk\":true\}\}"
+  let begin = s.register(marie(), [])
+  let c = s.finish_registration(begin.session, created(d, begin.session))
+  assert_eq(c.id, webauthn.to_text(d.id))
+  assert_eq(c.user_id, webauthn.to_text(USER.to_bytes()))
+  assert_eq(c.algorithm, webauthn.ES256)
+  assert_eq(c.transports.join(" "), "internal hybrid")
+  assert_eq("{c.attachment} {c.discoverable} {c.user_verified}", "platform true true")
+  assert_eq(c.model, "30313233-3435-3637-3839-616263646566")
+  assert_eq("{c.attestation} {c.attestation_type} {c.attestation_trusted}", "none none false")
+
+  // Through a database, as JSON.
+  let stored: webauthn.Credential? = json.decode(json.encode(c))
+  let again = stored ?? c
+  let start = s.sign_in([again])
+  let kept: webauthn.Session? = json.decode(json.encode(start.session))
+  d.count = 2
+  let text = signed(d, start.session)
+  assert_eq(webauthn.credential_id(text)?, c.id)
+  let done = s.finish_sign_in(kept ?? webauthn.Session(), text, [again])
+  assert_eq("{done.credential.sign_count} {done.user_verified} {done.cloned}", "2 true false")
+  assert_eq(done.user_id, c.user_id)
+}
+
+fn test_without_a_user_name() -> ! {
+  let s = site()
+  var d = device()
+  let c = registered(d)
+  let begin = s.sign_in([])
+  assert_eq(begin.session.user_id, "")
+  assert_eq((begin.options.get("allowCredentials") ?? jsonvalue.Null).len(), 0)
+
+  // The answer must say who it is, and it must be the passkey's owner.
+  d.count = 2
+  assert_eq(sign_in_of(s, begin.session, signed(d, begin.session)?, [c]), "user")
+  d.handle = "someone-else"
+  assert_eq(sign_in_of(s, begin.session, signed(d, begin.session)?, [c]), "user")
+  d.handle = USER
+  assert_eq(sign_in_of(s, begin.session, signed(d, begin.session)?, [c]), "ok")
+  assert_eq(sign_in_of(s, begin.session, signed(d, begin.session)?, []), "credential")
+
+  // An empty handle, as some browsers send, is none.
+  d.handle = ""
+  let named = s.sign_in([c])
+  let text = signed(d, named.session)?.replace("\"signature\"", "\"userHandle\":\"\",\"signature\"")
+  assert_eq(sign_in_of(s, named.session, text, [c]), "ok")
+  assert_eq(sign_in_of(s, named.session, text.replace("\"userHandle\":\"\"", "\"userHandle\":null"), [c]), "ok")
+}
+
+fn test_every_kind_of_key() -> ! {
+  for algorithm in [webauthn.EDDSA, webauthn.ED25519, webauthn.ES256, webauthn.ESP256] {
+    let ed = algorithm == webauthn.EDDSA or algorithm == webauthn.ED25519
+    let key = if ed { x509.generate_ed25519()? } else { x509.generate_p256()? }
+    var s = site()
+    s.algorithms = [algorithm]
+    var d = Device(key: key, cose: cose_key(key.public_key()?, algorithm)?)
+    let begin = s.register(marie(), [])
+    let c = s.finish_registration(begin.session, created(d, begin.session))
+    d.count = 5
+    assert_eq(sign_in(s, d, c)?, "ok")
+  }
+}
+
+fn test_what_the_page_gets() -> ! {
+  var s = site()
+  s.attachment = "platform"
+  s.hints = ["client-device"]
+  s.app_id = "https://shop.example/u2f.json"
+  let c = registered(device()?)
+  let begin = s.register(marie(), [c])
+  let o = jsonvalue.parse(begin.json())
+  let wanted = {
+    "/rp/id": "shop.example",
+    "/user/id": webauthn.to_text(USER.to_bytes()),
+    "/user/displayName": "Marie",
+    "/challenge": begin.session.challenge,
+    "/pubKeyCredParams/0/type": "public-key",
+    "/excludeCredentials/0/id": c.id,
+    "/excludeCredentials/0/transports/1": "hybrid",
+    "/authenticatorSelection/residentKey": "preferred",
+    "/authenticatorSelection/authenticatorAttachment": "platform",
+    "/hints/0": "client-device",
+    "/attestation": "none",
+    "/extensions/appidExclude": "https://shop.example/u2f.json"
+  }
+  for place in wanted.keys() {
+    assert_eq("{place} {(o.pointer(place) ?? jsonvalue.Null).as_string() ?? "missing"}", "{place} {wanted[place] ?? ""}")
+  }
+  assert_eq((o.pointer("/pubKeyCredParams/2/alg") ?? jsonvalue.Null).as_int() ?? 0, -257)
+  assert_eq((o.get("timeout") ?? jsonvalue.Null).as_int() ?? 0, 300000)
+
+  // 32 random bytes, never the same.
+  assert_eq(webauthn.from_text(begin.session.challenge)?.len(), 32)
+  assert(s.register(marie(), [])?.session.challenge != begin.session.challenge, "random")
+
+  // Without a limit, there's no timeout and the session doesn't end.
+  s.timeout_ms = 0
+  s.app_id = ""
+  s.hints = []
+  let r = s.sign_in([c])
+  assert(not r.options.has("timeout") and not r.options.has("hints") and not r.options.has("extensions"), r.json())
+  assert_eq((r.options.pointer("/allowCredentials/0/id") ?? jsonvalue.Null).as_string() ?? "", c.id)
+  assert_eq(r.session.expires_ms, 0)
+}
+
+fn test_settings_are_checked() {
+  let good = site()
+  assert(settings(good) == "ok", settings(good))
+  var cases: Map[String, webauthn.Site] = {}
+  for id in ["", "https://shop.example", "shop.example:443", "Shop.example", "*.shop.example", "192.0.2.1"] {
+    var s = good
+    s.id = id
+    cases["the id \"{id}\""] = s
+  }
+  for o in ["shop.example", "http://shop.example", "https://shop.example/", "https://shop.example:443", "https://shop.example:0", "https://shop.example:08", "https://shop.example:1:2", "https://bank.example", "https://notshop.example", "https://a@shop.example", "https://"] {
+    var s = good
+    s.origins = [o]
+    cases["the origin \"{o}\""] = s
+  }
+
+  var s = good
+  s.name = ""
+  cases["the site needs a name"] = s
+  s = good
+  s.origins = []
+  cases["the site needs an origin"] = s
+  s = good
+  s.related = ["https://shop.example/x"]
+  cases["\"https://shop.example/x\" isn't an origin"] = s
+  s = good
+  s.algorithms = []
+  cases["no algorithm"] = s
+  s = good
+  s.algorithms = [-35]
+  cases["the algorithm -35"] = s
+  s = good
+  s.user_verification = "always"
+  cases["user_verification is \"always\""] = s
+  s = good
+  s.require_attestation = true
+  cases["require_attestation needs"] = s
+
+  for start in cases.keys() {
+    let message = settings(cases[start] ?? good)
+    assert(message.starts_with("webauthn: {start}"), "{message}, not {start}")
+  }
+
+  var local = webauthn.Site(id: "localhost", name: "Shop", origins: ["http://localhost:3000", "https://localhost"])
+  assert_eq(settings(local), "ok")
+  local.origins = []
+  local.related = ["android:apk-key-hash:abc"]
+  assert_eq(settings(local), "ok")
+}
+
+private fn settings(s: webauthn.Site) -> String {
+  match s.check() {
+    ok -> "ok"
+    err(e) -> e.message
+  }
+}
+
+fn test_users_are_checked() -> ! {
+  var long = ""
+  for _ in 0..65 {
+    long = "{long}a"
+  }
+  let cases = [webauthn.User("".to_bytes(), "a", ""), webauthn.User(long.to_bytes(), "a", ""), webauthn.User("a".to_bytes(), "", "")]
+  for u in cases {
+    match site().register(u, []) {
+      ok(_) -> assert(false, "accepted")
+      err(e) -> assert_eq(e.fields["reason"] ?? "", "settings")
+    }
+  }
+  let named = site().register(webauthn.User(id: "a".to_bytes(), name: "marie"), [])
+  assert_eq((named.options.pointer("/user/displayName") ?? jsonvalue.Null).as_string() ?? "", "marie")
+
+  // One person's passkeys at a time.
+  let c = registered(device()?)
+  var other = c
+  other.user_id = "abcd"
+  match site().sign_in([c, other]) {
+    ok(_) -> assert(false, "accepted")
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "settings")
+  }
+}
+
+fn test_related_origins() -> ! {
+  var s = site()
+  s.related = ["https://shop.quebec", "android:apk-key-hash:abc"]
+  assert_eq(s.related_origins(), "\{\"origins\":[\"https://shop.example\",\"https://login.shop.example:8443\",\"https://shop.quebec\"]\}")
+  var d = device()
+  for origin in ["https://shop.quebec", "android:apk-key-hash:abc", "https://login.shop.example:8443"] {
+    d.origin = origin
+    assert_eq(registration(s, d), "ok")
+  }
+}
+
+// ================================================================ attacks on the client data
+
+fn test_another_page() -> ! {
+  var d = device()
+  let c = registered(d)
+  d.count = 2
+  for origin in ["https://sh0p.example", "http://shop.example", "https://shop.example:8443", "https://shop.example/", "https://shop.example.bank.example", "https://evil.shop.example", "HTTPS://shop.example", "", "null"] {
+    d.origin = origin
+    assert_eq("{origin} {registration(site(), d)}", "{origin} origin")
+    assert_eq("{origin} {sign_in(site(), d, c)?}", "{origin} origin")
+  }
+}
+
+fn test_another_site() -> ! {
+  var d = device()
+  let c = registered(d)
+  d.count = 2
+  for rp in ["bank.example", "", "https://shop.example", "SHOP.example"] {
+    d.rp = rp
+    assert_eq(registration(site(), d), "rp_id")
+    assert_eq(sign_in(site(), d, c)?, "rp_id")
+  }
+}
+
+fn test_replayed_answers() -> ! {
+  let s = site()
+  var d = device()
+  let first = s.register(marie(), [])
+  let old = created(d, first.session)
+  let c = s.finish_registration(first.session, old)
+
+  // The same answer, for a new challenge.
+  let second = s.register(marie(), [])
+  assert_eq(registration_of(s, second.session, old), "challenge")
+
+  d.count = 2
+  let start = s.sign_in([c])
+  let text = signed(d, start.session)
+  let done = s.finish_sign_in(start.session, text, [c])
+  assert_eq(sign_in_of(s, s.sign_in([c])?.session, text, [c]), "challenge")
+
+  // Even when the session wasn't deleted, the counter gives it away.
+  assert_eq(sign_in_of(s, start.session, text, [done.credential]), "cloned")
+
+  for challenge in ["AAAA", "{start.session.challenge}=", start.session.challenge.lower(), "{start.session.challenge}A"] {
+    d.challenge = challenge
+    assert_eq(sign_in_of(s, start.session, signed(d, start.session)?, [c]), "challenge")
+  }
+}
+
+fn test_answers_of_the_other_ceremony() -> ! {
+  let s = site()
+  var d = device()
+  let c = registered(d)
+  d.kind = "webauthn.get"
+  assert_eq(registration(s, d), "type")
+  d.kind = "webauthn.create"
+  assert_eq(sign_in(s, d, c)?, "type")
+  d.kind = "payment.get"
+  assert_eq(sign_in(s, d, c)?, "type")
+
+  // Nor a session of one for the other.
+  let begin = s.register(marie(), [])
+  assert_eq(sign_in_of(s, begin.session, signed(d, begin.session)?, [c]), "session")
+  let start = s.sign_in([c])
+  assert_eq(registration_of(s, start.session, created(d, start.session)), "session")
+  assert_eq(registration_of(s, webauthn.Session(purpose: "register"), created(d, start.session)), "session")
+  assert_eq(registration_of(s, webauthn.Session(), created(d, start.session)), "session")
+}
+
+fn test_late_answers() -> ! {
+  var s = site()
+  let d = device()
+  s.now_ms = 1_800_000_000_000
+  let begin = s.register(marie(), [])
+  let text = created(d, begin.session)
+  s.now_ms += 299_999
+  assert_eq(registration_of(s, begin.session, text), "ok")
+  s.now_ms += 1
+  assert_eq(registration_of(s, begin.session, text), "expired")
+}
+
+// Sessions outlive the program and move between computers: their end is told
+// by the calendar.
+fn test_the_end_is_on_the_calendar() -> ! {
+  let begin = site().sign_in([])
+  let wait = begin.session.expires_ms - time.now().unix_ms()
+  assert(wait > 200_000 and wait <= 300_000, "{wait}")
+}
+
+fn test_pages_inside_others() -> ! {
+  var s = site()
+  var d = device()
+  d.extra = ",\"crossOrigin\":false"
+  assert_eq(registration(s, d), "ok")
+  let inside = ",\"crossOrigin\":true"
+  let named = ",\"crossOrigin\":true,\"topOrigin\":\"https://news.example\""
+  for extra in [inside, named, ",\"topOrigin\":\"https://news.example\""] {
+    d.extra = extra
+    assert_eq(registration(s, d), "cross_origin")
+  }
+  s.cross_origin = true
+  assert_eq(registration(s, d), "cross_origin")
+  d.extra = named
+  assert_eq(registration(s, d), "cross_origin")
+  d.extra = inside
+  assert_eq(registration(s, d), "ok")
+  s.top_origins = ["https://news.example"]
+  d.extra = named
+  assert_eq(registration(s, d), "ok")
+  d.extra = ",\"topOrigin\":\"https://news.example\""
+  assert_eq(registration(s, d), "cross_origin")
+  d.extra = ",\"crossOrigin\":\"no\""
+  assert_eq(registration(s, d), "malformed")
+}
+
+fn test_client_data_written_twice() -> ! {
+  var d = device()
+  d.origin = "https://bank.example"
+  d.extra = ",\"origin\":\"https://shop.example\""
+  assert_eq(registration(site(), d), "malformed")
+}
+
+// ================================================================ attacks on the authenticator's part
+
+fn test_altered_signatures() -> ! {
+  let s = site()
+  var d = device()
+  let c = registered(d)
+  d.count = 2
+  let start = s.sign_in([c])
+  let client = client_data(d, "webauthn.get", start.session).to_bytes()
+  let auth = crypto.sha256(d.rp.to_bytes()) + bytes([5]) + four(2)
+  let good = d.key.sign(auth + crypto.sha256(client))
+  assert_eq(sign_in_of(s, start.session, signed_with(d, client, auth, good), [c]), "ok")
+
+  for i in 0..good.len() {
+    let changed = good.slice(0, i) + bytes([good.byte(i) ^ 1]) + good.slice(i + 1, good.len())
+    assert_eq(sign_in_of(s, start.session, signed_with(d, client, auth, changed), [c]), "signature")
+  }
+  for wrong in [good + bytes([0]), good.slice(0, good.len() - 1), x509.ecdsa_raw(good) ?? good.slice(0, 1), bytes([0x30, 6, 2, 1, 0, 2, 1, 0])] {
+    assert_eq(sign_in_of(s, start.session, signed_with(d, client, auth, wrong), [c]), "signature")
+  }
+
+  // Signed data that changed after: the flags, the counter, the page.
+  let louder = crypto.sha256(d.rp.to_bytes()) + bytes([1]) + four(2)
+  assert_eq(sign_in_of(s, start.session, signed_with(d, client, louder, good), [c]), "signature")
+  let higher = crypto.sha256(d.rp.to_bytes()) + bytes([5]) + four(3)
+  assert_eq(sign_in_of(s, start.session, signed_with(d, client, higher, good), [c]), "signature")
+  let spaced = " {client_data(d, "webauthn.get", start.session)}".to_bytes()
+  assert_eq(sign_in_of(s, start.session, signed_with(d, spaced, auth, good), [c]), "signature")
+
+  // Another key.
+  d.key = x509.generate_p256()
+  assert_eq(sign_in(s, d, c)?, "signature")
+}
+
+fn test_someone_elses_passkey() -> ! {
+  let s = site()
+  var mine = device()
+  let my_credential = registered(mine)
+  var theirs = device()
+  theirs.id = "passkey-0002".to_bytes()
+  var other = registered(theirs)
+  other.user_id = webauthn.to_text("paul-0002".to_bytes())
+
+  // Marie's sign-in, answered with Paul's passkey.
+  mine.count = 2
+  theirs.count = 2
+  let begin = s.sign_in([my_credential])
+  let text = signed(theirs, begin.session)
+  assert_eq(sign_in_of(s, begin.session, text, [my_credential, other]), "credential")
+  var open = begin.session
+  open.allowed = []
+  assert_eq(sign_in_of(s, open, text, [my_credential, other]), "user")
+
+  // Marie's passkey, saying that it's Paul's.
+  mine.handle = "paul-0002"
+  assert_eq(sign_in_of(s, begin.session, signed(mine, begin.session)?, [my_credential]), "user")
+}
+
+fn test_presence_and_verification() -> ! {
+  var s = site()
+  var d = device()
+  let c = registered(d)
+  d.count = 2
+  d.flags = 0x04
+  assert_eq(registration(s, d), "flags")
+  assert_eq(sign_in(s, d, c)?, "flags")
+
+  // Only a registration made without asking may have no one there.
+  let begin = s.register(marie(), [])
+  var quiet = begin.session
+  quiet.conditional = true
+  assert_eq(registration_of(s, quiet, created(d, quiet)), "ok")
+
+  d.flags = 0x01
+  assert_eq(sign_in(s, d, c)?, "ok")
+  s.user_verification = "required"
+  assert_eq(sign_in(s, d, c)?, "user_verification")
+  assert_eq(registration(s, d), "user_verification")
+}
+
+fn test_backup_flags() -> ! {
+  var s = site()
+  var d = device()
+  let c = registered(d)
+  d.count = 2
+
+  // Copied, but not able to be.
+  d.flags = 0x15
+  assert_eq(registration(s, d), "flags")
+  assert_eq(sign_in(s, d, c)?, "flags")
+
+  // Able to be copied now, but not when it was made.
+  d.flags = 0x0D
+  assert_eq(sign_in(s, d, c)?, "flags")
+  let synced = registered(d)
+  assert(synced.backup_eligible and not synced.backed_up, "flags")
+  d.flags = 0x1D
+  d.count = 3
+  let start = s.sign_in([synced])
+  assert(s.finish_sign_in(start.session, signed(d, start.session)?, [synced])?.credential.backed_up, "copied now")
+  s.allow_synced = false
+  assert_eq(registration(s, d), "synced")
+}
+
+fn test_counters() -> ! {
+  var s = site()
+  var d = device()
+  d.count = 7
+  let c = registered(d)
+  for count in [7, 6, 0] {
+    d.count = count
+    assert_eq(sign_in(s, d, c)?, "cloned")
+  }
+  s.clones = "report"
+  d.count = 6
+  let start = s.sign_in([c])
+  let done = s.finish_sign_in(start.session, signed(d, start.session)?, [c])
+  assert(done.cloned, "reported")
+  assert_eq(done.credential.sign_count, 7)
+
+  // Passkeys copied between devices don't count.
+  d.count = 0
+  let still = registered(d)
+  assert_eq(sign_in(site(), d, still)?, "ok")
+}
+
+fn test_models() -> ! {
+  let d = device()
+  let model = "30313233-3435-3637-3839-616263646566"
+  var s = site()
+  s.refused_models = [model]
+  assert_eq(registration(s, d), "model")
+  s = site()
+  s.allowed_models = ["00000000-0000-0000-0000-000000000000"]
+  assert_eq(registration(s, d), "model")
+  s.allowed_models = [model]
+  assert_eq(registration(s, d), "ok")
+}
+
+fn test_older_u2f_keys() -> ! {
+  var s = site()
+  var d = device()
+  let c = registered(d)
+  d.count = 2
+  d.rp = "https://shop.example/u2f.json"
+  d.outer = ",\"clientExtensionResults\":\{\"appid\":true\}"
+  assert_eq(sign_in(s, d, c)?, "rp_id")
+  s.app_id = d.rp
+  assert_eq(sign_in(s, d, c)?, "ok")
+  d.outer = ""
+  assert_eq(sign_in(s, d, c)?, "rp_id")
+}
+
+// ================================================================ attacks on the keys
+
+fn test_wrong_algorithms() -> ! {
+  // A key that wasn't asked for.
+  var s = site()
+  s.algorithms = [webauthn.EDDSA]
+  assert_eq(registration(s, device()?), "algorithm")
+
+  let p = x509.generate_p256()
+  let key = p.public_key()?.key
+  let x = key.slice(1, 33)
+  let y = key.slice(33, 65)
+  let ed = x509.generate_ed25519()?.public_key()?.key
+  let short = bytes([1]) + x
+  let good = cbor.map().int_at(1, 2).int_at(3, -7).int_at(-1, 1).bytes_at(-2, x).bytes_at(-3, y).done()
+  let cases = [
+    // The algorithm of one kind of key, over another kind.
+    "algorithm", "algorithm", "algorithm", "algorithm", "algorithm", "algorithm",
+    "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed"
+  ]
+  let keys = [
+    cbor.map().int_at(1, 3).int_at(3, -7).int_at(-1, 1).bytes_at(-2, x).bytes_at(-3, y).done(),
+    cbor.map().int_at(1, 2).int_at(3, -7).int_at(-1, 2).bytes_at(-2, x).bytes_at(-3, y).done(),
+    cbor.map().int_at(1, 2).int_at(3, -8).int_at(-1, 6).bytes_at(-2, ed).done(),
+    cbor.map().int_at(1, 2).int_at(3, -257).bytes_at(-1, x).bytes_at(-2, bytes([1, 0, 1])).done(),
+    cbor.map().int_at(1, 2).int_at(3, 0).int_at(-1, 1).bytes_at(-2, x).bytes_at(-3, y).done(),
+    cbor.map().int_at(1, 3).int_at(3, -257).bytes_at(-1, bytes([0x81]) + x + y + bytes([1])).bytes_at(-2, bytes([1, 0, 1])).done(),
+
+    // Not on the curve, cut, too long, missing, of another type, weak.
+    good.with_value(cbor.int(-3), cbor.bytes(x)),
+    good.with_value(cbor.int(-2), cbor.bytes(x.slice(0, 31))),
+    good.with_value(cbor.int(-2), cbor.bytes(short)),
+    good.without(cbor.int(-3)),
+    good.without(cbor.int(3)),
+    good.with_value(cbor.int(-3), cbor.bool(true)),
+    cbor.map().int_at(1, 1).int_at(3, -8).int_at(-1, 6).bytes_at(-2, ed.slice(0, 31)).done(),
+    cbor.map().int_at(1, 1).int_at(3, -8).int_at(-1, 6).bytes_at(-2, bytes([1]) + zeros(31)).done(),
+    cbor.map().int_at(1, 3).int_at(3, -257).bytes_at(-1, zeros(256)).bytes_at(-2, bytes([1, 0, 1])).done()
+  ]
+  var d = device()
+  for i in 0..keys.len() {
+    d.cose = keys[i].encode()
+    assert_eq("{i} {registration(site(), d)}", "{i} {cases[i]}")
+  }
+
+  // A stored key that isn't of the stored kind.
+  d = device()
+  var c = registered(d)
+  c.algorithm = -8
+  assert_eq(sign_in(site(), d, c)?, "algorithm")
+}
+
+private fn zeros(n: Int) -> Bytes {
+  var out: List[Int] = []
+  for _ in 0..n {
+    out.push(0)
+  }
+  bytes(out)
+}
+
+// ================================================================ malformed answers
+
+fn test_authenticator_data() -> ! {
+  var d = device()
+
+  // Extensions, said to be there or not.
+  let extensions = cbor.map().int("credProtect", 2).done().encode()
+  d.tail = extensions
+  assert_eq(registration(site(), d), "malformed")
+  d.flags = 0x85
+  assert_eq(registration(site(), d), "ok")
+  d.tail = extensions + bytes([0])
+  assert_eq(registration(site(), d), "malformed")
+  for tail in [bytes([]), bytes([1]), bytes([0xA1]), bytes([0xBF, 0xFF]), bytes([0xC1, 0xA0])] {
+    d.tail = tail
+    assert_eq(registration(site(), d), "malformed")
+  }
+  d.tail = bytes([])
+  d.flags = 5
+
+  // Ids that are empty or too long, or another than the answer's.
+  d.id = bytes([])
+  d.named = "a".to_bytes()
+  assert_eq(registration(site(), d), "malformed")
+  d.id = "b".to_bytes()
+  assert_eq(registration(site(), d), "credential")
+  d.named = bytes([])
+  d.id = zeros(1023)
+  assert_eq(registration(site(), d), "ok")
+  d.id = zeros(1024)
+  assert_eq(registration(site(), d), "malformed")
+
+  // Extensions of a sign-in are given.
+  let mine = device()
+  let c = registered(mine)
+  var e = mine
+  e.count = 2
+  e.flags = 0x85
+  e.tail = extensions
+  let start = site().sign_in([c])
+  let done = site().finish_sign_in(start.session, signed(e, start.session)?, [c])
+  assert_eq((done.authenticator_extensions.get("credProtect") ?? cbor.Null).as_int() ?? 0, 2)
+}
+
+fn test_every_cut() -> ! {
+  let s = site()
+  let d = device()
+  let begin = s.register(marie(), [])
+  let auth = new_auth(d)
+  let client = webauthn.to_text(client_data(d, "webauthn.create", begin.session).to_bytes())
+  for n in 0..auth.len() {
+    let object = cbor.map().string("fmt", "none").value("attStmt", cbor.empty_map()).bytes("authData", auth.slice(0, n)).done().encode()
+    let text = answer(d, jsonvalue.object().string("clientDataJSON", client).string("attestationObject", webauthn.to_text(object)).done())
+    assert_eq("{n} {registration_of(s, begin.session, text)}", "{n} malformed")
+  }
+
+  // The attestation object itself, cut.
+  let whole = cbor.map().string("fmt", "none").value("attStmt", cbor.empty_map()).bytes("authData", auth).done().encode()
+  for n in 0..whole.len() {
+    let cut = if n == 0 { bytes([0xFF]) } else { whole.slice(0, n) }
+    let text = answer(d, jsonvalue.object().string("clientDataJSON", client).string("attestationObject", webauthn.to_text(cut)).done())
+    assert_eq("{n} {registration_of(s, begin.session, text)}", "{n} malformed")
+  }
+
+  // Without a new passkey in it.
+  let bare = cbor.map().string("fmt", "none").value("attStmt", cbor.empty_map()).bytes("authData", crypto.sha256(d.rp.to_bytes()) + bytes([5]) + four(1)).done().encode()
+  let text = answer(d, jsonvalue.object().string("clientDataJSON", client).string("attestationObject", webauthn.to_text(bare)).done())
+  assert_eq(registration_of(s, begin.session, text), "malformed")
+}
+
+fn test_malformed_answers() -> ! {
+  let s = site()
+  let d = device()
+  let c = registered(d)
+  let start = s.sign_in([c])
+  let good = signed(d, start.session)
+  let id = webauthn.to_text(d.id)
+  let cases = [
+    "", "[]", "\{", "\{\}", "null", "{good}x",
+    good.replace("\"public-key\"", "\"password\""),
+    good.replace("\"rawId\":\"{id}\"", "\"rawId\":\"AAAA\""),
+    good.replace("\"rawId\":\"{id}\"", "\"rawId\":5"),
+    good.replace("\"id\":\"{id}\",", ""),
+    good.replace("\"id\":\"{id}\"", "\"id\":\"a+b/\""),
+    good.replace("\"id\":\"{id}\"", "\"id\":\"\""),
+    good.replace("\"id\":\"{id}\"", "\"id\":\"{id}\",\"id\":\"{id}\""),
+    good.replace("\"response\"", "\"answer\""),
+    good.replace("\"signature\"", "\"sig\""),
+    good.replace("\"authenticatorData\":\"", "\"authenticatorData\":\"AA"),
+    good.replace("\"clientDataJSON\":\"", "\"clientDataJSON\":\"AA")
+  ]
+  for i in 0..cases.len() {
+    assert_eq("{i} {sign_in_of(s, start.session, cases[i], [c])}", "{i} malformed")
+  }
+
+  // An id too long, an answer too large.
+  let long = answer(Device(key: d.key, id: zeros(1024)), jsonvalue.empty_object())
+  assert_eq(sign_in_of(s, start.session, long, [c]), "malformed")
+  var small = s
+  small.max_answer = 100
+  assert_eq(sign_in_of(small, start.session, good, [c]), "malformed")
+  match webauthn.credential_id(webauthn.to_text(zeros(800000))) {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "malformed")
+  }
+
+  // The attestation object's parts.
+  let begin = s.register(marie(), [])
+  let client = webauthn.to_text(client_data(d, "webauthn.create", begin.session).to_bytes())
+  let full = cbor.map().string("fmt", "none").value("attStmt", cbor.empty_map()).bytes("authData", new_auth(d)).done()
+  let objects = [cbor.int(1), full.with("fmt", cbor.int(1)), full.without(cbor.string("fmt")), full.with("authData", cbor.string("a")), cbor.map().bytes("fmt", bytes([1])).done(), full.without(cbor.string("attStmt"))]
+  for o in objects {
+    let text = answer(d, jsonvalue.object().string("clientDataJSON", client).string("attestationObject", webauthn.to_text(o.encode())).done())
+    assert_eq(registration_of(s, begin.session, text), "malformed")
+  }
+}
+
+fn test_base64url_has_one_form() -> ! {
+  assert_eq(webauthn.from_text("YQ")?.hex(), "61")
+  assert_eq(webauthn.from_text("YQ==")?.hex(), "61")
+  for text in ["", "=", "YR", "YQ===", "Y Q", "Y+8", "Y/8", "Y", "YQ\n"] {
+    match webauthn.from_text(text) {
+      ok(b) -> assert(false, "\"{text}\" was read as {b.hex()}")
+      err(e) -> assert_eq(e.fields["reason"] ?? "", "malformed")
+    }
+  }
+}

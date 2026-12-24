@@ -1,0 +1,9 @@
+{
+  "name": "webauthn",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "cbor": "../cbor",
+    "jsonvalue": "../jsonvalue",
+    "x509": "../x509"
+  }
+}

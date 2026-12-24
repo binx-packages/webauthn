@@ -1,0 +1,10 @@
+webauthn, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+testdata/spec.txt holds the test vectors of "Web Authentication: An API for
+accessing Public Key Credentials", section 16 (https://www.w3.org/TR/webauthn-3/),
+rewritten as one line each by tools/make_testdata.py. Copyright (c) World Wide
+Web Consortium, https://www.w3.org/copyright/software-license-2023/. The
+private keys behind them are public.

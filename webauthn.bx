@@ -1,0 +1,1423 @@
+/*
+  webauthn.bx: passkeys (W3C Web Authentication, levels 2 and 3), the
+  server's side, called the relying party. Two ceremonies, each of two
+  steps:
+
+    let begin = site.register(user, existing)        // send begin.json() to the page
+    let credential = site.finish_registration(session, answer)
+
+    let begin = site.sign_in(credentials)
+    let done = site.finish_sign_in(session, answer, credentials)
+
+  Between the steps, keep `begin.session` on the server and delete it when
+  the answer comes: it holds the challenge, which is good for one answer.
+
+  Comments name the steps of sections 7.1 (registering) and 7.2 (signing
+  in) of the specification, https://www.w3.org/TR/webauthn-3/.
+*/
+
+import base64
+import cbor
+import crypto
+import jsonvalue
+import time
+import x509
+
+// COSE's numbers for the algorithms this package checks.
+let ES256 = -7
+let EDDSA = -8
+let RS256 = -257
+
+// The same two, named with their curve (RFC 9864).
+let ESP256 = -9
+let ED25519 = -19
+
+// The bits of the authenticator's flags.
+let UP = 1
+let UV = 4
+let BE = 8
+let BS = 16
+let AT = 64
+let ED = 128
+
+let AAGUID_OID = "1.3.6.1.4.1.45724.1.1.4"
+
+// ================================================================ failures
+
+/*
+  Every refusal is Unauthorized (Invalid for "malformed" and "settings"),
+  with the reason, for programs, in its field "reason". Tell the person only
+  that it didn't work.
+*/
+private fn refuse(reason: String, what: String) -> ! {
+  return Unauthorized("webauthn: {what}", {"reason": reason})
+}
+
+private fn bad(what: String) -> ! {
+  return Invalid("webauthn: {what}", {"reason": "malformed"})
+}
+
+private fn wrong(what: String) -> ! {
+  return Invalid("webauthn: {what}", {"reason": "settings"})
+}
+
+// ================================================================ small helpers
+
+// Bytes as base64url without "=", the form browsers use.
+fn to_text(data: Bytes) -> String {
+  base64.url_encode(data)
+}
+
+// And back. Only the one text that `to_text` writes for some bytes is read
+// ("=" at the end aside, which some libraries add).
+fn from_text(text: String) -> Bytes! {
+  var s = text
+  while s.ends_with("=") and text.len() - s.len() < 2 {
+    s = s.slice(0, s.len() - 1)
+  }
+  let data = base64.url_decode(s) ?? nothing()
+  if s == "" or to_text(data) != s {
+    bad("text that isn't base64url")?
+  }
+  data
+}
+
+private fn nothing() -> Bytes {
+  "".to_bytes()
+}
+
+private fn has(list: List[String], s: String) -> Bool {
+  for x in list {
+    if x == s {
+      return true
+    }
+  }
+  false
+}
+
+private fn has_int(list: List[Int], n: Int) -> Bool {
+  for x in list {
+    if x == n {
+      return true
+    }
+  }
+  false
+}
+
+// An authenticator's model, as people write it: 8-4-4-4-12 hex digits.
+private fn uuid_text(b: Bytes) -> String {
+  let h = b.hex()
+  "{h.slice(0, 8)}-{h.slice(8, 12)}-{h.slice(12, 16)}-{h.slice(16, 20)}-{h.slice(20, 32)}"
+}
+
+// A big-endian number of up to 4 bytes.
+private fn number(b: Bytes) -> Int {
+  var n = 0
+  for i in 0..b.len() {
+    n = (n << 8) | b.byte(i)
+  }
+  n
+}
+
+private fn without_zeros(b: Bytes) -> Bytes {
+  var at = 0
+  while at < b.len() and b.byte(at) == 0 {
+    at += 1
+  }
+  b.slice(at, b.len())
+}
+
+// ================================================================ the site
+
+/*
+  Your site, and what it accepts. `id`, `name` and `origins` are needed;
+  the rest has safe defaults.
+*/
+type Site {
+  // The relying party's id: your domain, "shop.example", without "https://"
+  // or a port. Passkeys belong to it for good: changing it loses them all.
+  id: String
+
+  // Shown to the person.
+  name: String
+
+  // Every page that may use the passkeys, exactly: "https://shop.example",
+  // "https://login.shop.example:8443", "http://localhost:3000". They must be
+  // on `id`.
+  origins: List[String]
+
+  // Others that may too, on another domain (they need the file that
+  // `related_origins` makes) or apps ("android:apk-key-hash:...").
+  related: List[String] = []
+
+  // Accept pages shown inside another site's (in an iframe), and which
+  // sites those may be: an answer that names the outer page is accepted
+  // only when it's one of `top_origins`.
+  cross_origin: Bool = false
+  top_origins: List[String] = []
+
+  // Kinds of keys accepted, the most wanted first.
+  algorithms: List[Int] = [EDDSA, ES256, RS256]
+
+  // "required" (a PIN, a fingerprint or a face every time: a passkey is then
+  // enough to sign in), "preferred" or "discouraged".
+  user_verification: String = "preferred"
+
+  // Whether the device should remember the account, to sign in without a
+  // user name: "required", "preferred" or "discouraged".
+  resident_key: String = "preferred"
+
+  // "platform" (this device), "cross-platform" (a security key, a phone) or
+  // "" for both.
+  attachment: String = ""
+
+  // Hints for the browser's window: "security-key", "client-device",
+  // "hybrid".
+  hints: List[String] = []
+
+  // How long the person has, and the session is good for; 0: forever.
+  timeout_ms: Int = 300000
+
+  /*
+    Proof of the authenticator's model: "none", "indirect", "direct" or
+    "enterprise". `attestation_formats` are those accepted.
+    `attestation_roots`: the makers' authorities you trust;
+    `require_attestation` refuses what they didn't sign.
+  */
+  attestation: String = "none"
+  attestation_formats: List[String] = ["none", "packed", "fido-u2f", "tpm", "android-key", "apple", "compound"]
+  attestation_roots: List[x509.Certificate] = []
+  require_attestation: Bool = false
+
+  // Android keys kept by software alone.
+  android_software: Bool = false
+
+  // Models (aaguid) accepted, all when empty; and refused.
+  allowed_models: List[String] = []
+  refused_models: List[String] = []
+
+  // Accept passkeys that a device copies to others (iCloud, Google).
+  allow_synced: Bool = true
+
+  // When a signature counter doesn't grow, two copies of a key may exist:
+  // "refuse" the sign-in, or only "report" it in SignIn.cloned.
+  clones: String = "refuse"
+
+  // Keys registered with the older U2F API for this app id keep working.
+  app_id: String = ""
+
+  // The longest answer read, in bytes.
+  max_answer: Int = 262144
+
+  // The time, in milliseconds since 1970, for tests; 0: now.
+  now_ms: Int = 0
+
+  private fn now(self) -> Int {
+    if self.now_ms == 0 { time.now().unix_ms() } else { self.now_ms }
+  }
+
+  /*
+    Checks the settings: Invalid with what's wrong. `register` and `sign_in`
+    call it; call it yourself when the program starts to find out sooner.
+  */
+  fn check(self) -> ! {
+    if not is_domain(self.id) {
+      wrong("the id \"{self.id}\" isn't a domain like \"shop.example\" (no https://, port or capitals)")?
+    }
+    if self.name == "" {
+      wrong("the site needs a name")?
+    }
+    if self.origins.len() == 0 and self.related.len() == 0 {
+      wrong("the site needs an origin, like \"https://{self.id}\"")?
+    }
+    for o in self.origins {
+      let host = origin_host(o)
+      if host == "" or host != self.id and not host.ends_with(".{self.id}") {
+        wrong("the origin \"{o}\" isn't https://, on {self.id}, with nothing after the host or port")?
+      }
+    }
+    for o in self.related {
+      if o == "" or o.contains("://") and origin_host(o) == "" {
+        wrong("\"{o}\" isn't an origin")?
+      }
+    }
+    if self.algorithms.len() == 0 {
+      wrong("no algorithm is accepted")?
+    }
+    for a in self.algorithms {
+      if not has_int([ES256, EDDSA, RS256, ESP256, ED25519], a) {
+        wrong("the algorithm {a} isn't one this package checks")?
+      }
+    }
+
+    one_of("user_verification", self.user_verification, ["required", "preferred", "discouraged"])?
+    one_of("resident_key", self.resident_key, ["required", "preferred", "discouraged"])?
+    one_of("attachment", self.attachment, ["", "platform", "cross-platform"])?
+    one_of("attestation", self.attestation, ["none", "indirect", "direct", "enterprise"])?
+    one_of("clones", self.clones, ["refuse", "report"])?
+    if self.require_attestation and (self.attestation_roots.len() == 0 or self.attestation == "none") {
+      wrong("require_attestation needs attestation_roots, and an attestation other than \"none\"")?
+    }
+  }
+
+  // The file to serve at https://<id>/.well-known/webauthn, as
+  // application/json, for the origins in `related`.
+  fn related_origins(self) -> String {
+    var list = self.origins
+    for o in self.related {
+      if o.starts_with("https://") {
+        list.push(o)
+      }
+    }
+    jsonvalue.object().value("origins", jsonvalue.strings(list)).done().encode()
+  }
+
+  // -------------------------------------------------- registering
+
+  /*
+    Begins the registration of a passkey for `user`. `existing`: the ones
+    they have, so that a device isn't registered twice.
+  */
+  fn register(self, user: User, existing: List[Credential]) -> Ceremony! {
+    self.check()?
+    if user.id.len() == 0 or user.id.len() > 64 {
+      wrong("a user's id is 1 to 64 bytes")?
+    }
+    if user.name == "" {
+      wrong("a user needs a name")?
+    }
+
+    let session = self.begin("register", to_text(user.id), [])
+    var kinds: List[jsonvalue.Value] = []
+    for a in self.algorithms {
+      kinds.push(jsonvalue.object().string("type", "public-key").int("alg", a).done())
+    }
+    var selection = jsonvalue.object().string("residentKey", self.resident_key).bool("requireResidentKey", self.resident_key == "required").string("userVerification", self.user_verification)
+    if self.attachment != "" {
+      selection = selection.string("authenticatorAttachment", self.attachment)
+    }
+    var extensions = jsonvalue.object().bool("credProps", true)
+    if self.app_id != "" {
+      extensions = extensions.string("appidExclude", self.app_id)
+    }
+
+    let shown = if user.display_name == "" { user.name } else { user.display_name }
+    let person = jsonvalue.object().string("id", to_text(user.id)).string("name", user.name).string("displayName", shown).done()
+    let options = jsonvalue.object().value("rp", jsonvalue.object().string("id", self.id).string("name", self.name).done()).value("user", person).string("challenge", session.challenge).value("pubKeyCredParams", jsonvalue.array(kinds)).int("timeout", self.timeout_ms).value("excludeCredentials", descriptors(existing)).value("authenticatorSelection", selection.done()).value("hints", jsonvalue.strings(self.hints)).string("attestation", self.attestation).value("extensions", extensions.done()).done()
+    Ceremony(tidy(options, self.timeout_ms), session)
+  }
+
+  /*
+    Checks the browser's answer (the JSON of the credential, from its
+    toJSON()) and gives the passkey to store. Before storing it, make sure
+    that no one has a passkey with the same `id` (step 26).
+  */
+  fn finish_registration(self, session: Session, answer: String) -> Credential! {
+    self.check()?
+    self.check_session(session, "register")?
+    let a = self.read(answer)
+    let data = text_bytes(a.response, "clientDataJSON")
+    self.check_client(data, "webauthn.create", session)?
+
+    // Steps 12 and 13. Client data is hashed as the browser sent it.
+    let hash = crypto.sha256(data)
+    let object = read_cbor(text_bytes(a.response, "attestationObject")?, "the attestation object")
+    let format = as_text(object.get("fmt"), "the attestation's format")
+    let auth = read_auth_data(as_bytes(object.get("authData"), "the authenticator data")?)
+    let statement = object.get("attStmt") ?? cbor.Null
+
+    // Steps 14 to 19.
+    self.check_auth(auth, self.id, not session.conditional, session)?
+    if auth.credential_id.len() == 0 {
+      bad("the authenticator data holds no new credential")?
+    }
+    if auth.credential_id != a.id {
+      refuse("credential", "the answer's id isn't the one its authenticator gives")?
+    }
+
+    // Step 20.
+    let key = read_key(auth.public_key)
+    if not has_int(session.algorithms, key.algorithm) {
+      refuse("algorithm", "a key of the kind {key.algorithm}, which wasn't asked for")?
+    }
+
+    // Steps 21 to 24.
+    let model = uuid_text(auth.aaguid)
+    self.check_model(auth, model)?
+    let proof = self.check_attestation(format, statement, Signed(auth, key, hash))
+    if self.require_attestation and not proof.trusted {
+      refuse("untrusted", "the authenticator's model isn't proven by an authority you trust: {proof.why}")?
+    }
+
+    let props = a.extensions.pointer("/credProps/rk") ?? jsonvalue.Null
+    Credential(
+      id: to_text(a.id),
+      user_id: session.user_id,
+      public_key: to_text(auth.public_key),
+      algorithm: key.algorithm,
+      sign_count: auth.sign_count,
+      transports: a.transports,
+      attachment: a.attachment,
+      model: model,
+      user_verified: auth.flags & UV != 0,
+      backup_eligible: auth.flags & BE != 0,
+      backed_up: auth.flags & BS != 0,
+      discoverable: props.as_bool() ?? false,
+      attestation: format,
+      attestation_type: proof.kind,
+      attestation_trusted: proof.trusted
+    )
+  }
+
+  // -------------------------------------------------- signing in
+
+  /*
+    Begins a sign-in with one of `credentials`, the person's passkeys. With
+    none, the browser offers the passkeys it knows for this site and the
+    person needs no user name; their devices must have kept them
+    (`resident_key`).
+  */
+  fn sign_in(self, credentials: List[Credential]) -> Ceremony! {
+    self.check()?
+    var allowed: List[String] = []
+    for c in credentials {
+      allowed.push(c.id)
+    }
+
+    let user = if credentials.len() > 0 { credentials[0].user_id } else { "" }
+    for c in credentials {
+      if c.user_id != user {
+        wrong("the credentials belong to several people")?
+      }
+    }
+    let session = self.begin("sign-in", user, allowed)
+    var extensions = jsonvalue.object()
+    if self.app_id != "" {
+      extensions = extensions.string("appid", self.app_id)
+    }
+    let options = jsonvalue.object().string("challenge", session.challenge).int("timeout", self.timeout_ms).string("rpId", self.id).value("allowCredentials", descriptors(credentials)).string("userVerification", self.user_verification).value("hints", jsonvalue.strings(self.hints)).value("extensions", extensions.done()).done()
+    Ceremony(tidy(options, self.timeout_ms), session)
+  }
+
+  /*
+    Checks the browser's answer against the passkeys you have: the person's,
+    or for a sign-in without a user name the one that `credential_id(answer)`
+    names. Store the `credential` it gives in place of the old one: its
+    counter changed.
+  */
+  fn finish_sign_in(self, session: Session, answer: String, credentials: List[Credential]) -> SignIn! {
+    self.check()?
+    self.check_session(session, "sign-in")?
+    let a = self.read(answer)
+    let id = to_text(a.id)
+
+    // Steps 5 to 7: one that was asked for, that belongs to that person.
+    if session.allowed.len() > 0 and not has(session.allowed, id) {
+      refuse("credential", "the passkey isn't one that was asked for")?
+    }
+    var c = Credential(id: "", user_id: "", public_key: "")
+    for x in credentials {
+      if x.id == id {
+        c = x
+      }
+    }
+    if c.id == "" {
+      refuse("credential", "there's no passkey with this id")?
+    }
+    if session.user_id != "" and c.user_id != session.user_id {
+      refuse("user", "the passkey belongs to someone else")?
+    }
+    let sent = a.response.get("userHandle") ?? jsonvalue.Null
+    let handle = if sent.is_null() or (sent.as_string() ?? "-") == "" { "" } else { to_text(text_bytes(a.response, "userHandle")?) }
+    if handle == "" and session.user_id == "" {
+      refuse("user", "a sign-in without a user name must say whose passkey it is")?
+    }
+    if handle != "" and handle != c.user_id {
+      refuse("user", "the passkey belongs to someone else")?
+    }
+
+    // Steps 8 to 20.
+    let data = text_bytes(a.response, "clientDataJSON")
+    self.check_client(data, "webauthn.get", session)?
+    let raw = text_bytes(a.response, "authenticatorData")
+    let auth = read_auth_data(raw)
+    let old = self.app_id != "" and ((a.extensions.get("appid") ?? jsonvalue.Null).as_bool() ?? false)
+    self.check_auth(auth, if old { self.app_id } else { self.id }, true, session)?
+    if c.backup_eligible != (auth.flags & BE != 0) {
+      refuse("flags", "a passkey can't become one that is copied, or stop being one")?
+    }
+
+    // Step 21: over the authenticator data as it was sent.
+    let key = read_key(from_text(c.public_key)?)
+    if key.algorithm != c.algorithm {
+      refuse("algorithm", "the stored algorithm isn't the stored key's")?
+    }
+    if not key.public.verify(raw + crypto.sha256(data), text_bytes(a.response, "signature")?) {
+      refuse("signature", "the signature isn't valid")?
+    }
+
+    // Step 22.
+    let cloned = (auth.sign_count != 0 or c.sign_count != 0) and auth.sign_count <= c.sign_count
+    if cloned and self.clones == "refuse" {
+      refuse("cloned", "the counter went from {c.sign_count} to {auth.sign_count}: another copy of this passkey may exist")?
+    }
+
+    // Step 24. A counter that went back stays at its highest.
+    if not cloned {
+      c.sign_count = auth.sign_count
+    }
+    let verified = auth.flags & UV != 0
+    c.backed_up = auth.flags & BS != 0
+    c.user_verified = c.user_verified or verified
+    SignIn(credential: c, user_id: c.user_id, user_verified: verified, cloned: cloned, extensions: a.extensions, authenticator_extensions: auth.extensions)
+  }
+
+  // -------------------------------------------------- steps of both
+
+  private fn begin(self, purpose: String, user_id: String, allowed: List[String]) -> Session {
+    Session(
+      purpose: purpose,
+      challenge: to_text(crypto.random_bytes(32)),
+      user_id: user_id,
+      allowed: allowed,
+      algorithms: self.algorithms,
+      user_verification: self.user_verification,
+      expires_ms: if self.timeout_ms == 0 { 0 } else { self.now() + self.timeout_ms }
+    )
+  }
+
+  private fn check_session(self, session: Session, purpose: String) -> ! {
+    if session.purpose != purpose {
+      refuse("session", "the session was made for something else than \"{purpose}\"")?
+    }
+    // Never empty: an answer could then name an empty challenge.
+    if session.challenge.len() < 22 {
+      refuse("session", "the session's challenge is shorter than 16 bytes")?
+    }
+    if session.expires_ms != 0 and self.now() >= session.expires_ms {
+      refuse("expired", "the time to answer is over")?
+    }
+  }
+
+  // The parts of an answer that both ceremonies have.
+  private fn read(self, text: String) -> Answer! {
+    if text.len() > self.max_answer {
+      bad("the answer is {text.len()} bytes, more than the limit of {self.max_answer}")?
+    }
+    read_answer(text)
+  }
+
+  // Steps 7 to 11 (registering) and 10 to 14 (signing in).
+  private fn check_client(self, data: Bytes, kind: String, session: Session) -> ! {
+    let c = read_json(data.to_string() ?? "not UTF-8", "the client data")
+    if as_string(c, "type") != kind {
+      refuse("type", "the answer is a \"{as_string(c, "type")}\", not a \"{kind}\"")?
+    }
+    if not crypto.equal(as_string(c, "challenge").to_bytes(), session.challenge.to_bytes()) {
+      refuse("challenge", "the answer is for another challenge")?
+    }
+    let origin = as_string(c, "origin")
+    if not has(self.origins, origin) and not has(self.related, origin) {
+      refuse("origin", "the page \"{origin}\" isn't one of the site's")?
+    }
+
+    let inside = c.get("crossOrigin") ?? jsonvalue.bool(false)
+    if not inside.is_bool() {
+      bad("the client data's crossOrigin isn't true or false")?
+    }
+    let top = c.get("topOrigin") ?? jsonvalue.Null
+    if not self.cross_origin and ((inside.as_bool() ?? true) or not top.is_null()) {
+      refuse("cross_origin", "the page was inside another site's")?
+    }
+    if not top.is_null() and not (inside.as_bool() ?? false) {
+      refuse("cross_origin", "the client data names an outer page, but says there's none")?
+    }
+    if not top.is_null() and not has(self.top_origins, as_string(c, "topOrigin")) {
+      refuse("cross_origin", "the page was inside \"{as_string(c, "topOrigin")}\", which isn't one of top_origins")?
+    }
+  }
+
+  // Steps 14 to 17 (registering) and 15 to 19 (signing in).
+  private fn check_auth(self, auth: AuthData, id: String, presence: Bool, session: Session) -> ! {
+    if auth.rp_id_hash != crypto.sha256(id.to_bytes()) {
+      refuse("rp_id", "the answer is for another site than \"{id}\"")?
+    }
+    if presence and auth.flags & UP == 0 {
+      refuse("flags", "no one touched the authenticator")?
+    }
+    if session.user_verification == "required" and auth.flags & UV == 0 {
+      refuse("user_verification", "the authenticator didn't check who used it (PIN, fingerprint or face)")?
+    }
+    if auth.flags & BE == 0 and auth.flags & BS != 0 {
+      refuse("flags", "a passkey that is copied but can't be")?
+    }
+  }
+
+  private fn check_model(self, auth: AuthData, model: String) -> ! {
+    if has(self.refused_models, model) or self.allowed_models.len() > 0 and not has(self.allowed_models, model) {
+      refuse("model", "the authenticator's model, {model}, isn't accepted")?
+    }
+    if not self.allow_synced and auth.flags & BE != 0 {
+      refuse("synced", "a passkey that can be copied to other devices isn't accepted")?
+    }
+  }
+
+  // ------------------------------------------------ attestation (section 8)
+
+  private fn check_attestation(self, format: String, statement: cbor.Value, s: Signed) -> Proof! {
+    if not has(self.attestation_formats, format) {
+      refuse("attestation", "an attestation in the format \"{format}\", which isn't accepted")?
+    }
+    if not statement.is_map() and format != "compound" {
+      bad("the attestation statement isn't a map")?
+    }
+    if format == "none" {
+      if statement.len() != 0 {
+        refuse("attestation", "an attestation \"none\" that holds something")?
+      }
+      return Proof("none", [], false, "there's no attestation")
+    }
+    if format == "compound" {
+      return self.check_compound(statement, s)
+    }
+
+    let proof = if format == "packed" {
+      check_packed(statement, s)?
+    } else if format == "fido-u2f" {
+      check_u2f(statement, s)?
+    } else if format == "tpm" {
+      check_tpm(statement, s)?
+    } else if format == "android-key" {
+      check_android(statement, s, self.android_software)?
+    } else if format == "apple" {
+      check_apple(statement, s)?
+    } else {
+      return Unauthorized("webauthn: an attestation in the unknown format \"{format}\"", {"reason": "attestation"})
+    }
+    self.trust(proof)
+  }
+
+  // Whether the attestation's certificate comes from an authority in
+  // `attestation_roots` (step 24).
+  private fn trust(self, proof: Proof) -> Proof {
+    var p = proof
+    if p.chain.len() == 0 {
+      p.why = "it's only signed by itself"
+      return p
+    }
+    let check = x509.Check(roots: self.attestation_roots, intermediates: p.chain, usage: "any", at: self.now() / 1000)
+    match x509.verify(p.chain[0], check) {
+      ok(_) -> p.trusted = true
+      err(e) -> p.why = e.message
+    }
+    p
+  }
+
+  // Section 8.9: several statements, which must all hold.
+  private fn check_compound(self, statement: cbor.Value, s: Signed) -> Proof! {
+    let items = statement.as_array() ?? []
+    if items.len() < 2 or items.len() > 8 {
+      bad("a compound attestation holds 2 statements or more")?
+    }
+    var all = true
+    var why = ""
+    for item in items {
+      let format = as_text(item.get("fmt"), "a statement's format")
+      if format == "compound" {
+        bad("a compound attestation inside another")?
+      }
+      let p = self.check_attestation(format, item.get("attStmt") ?? cbor.Null, s)
+      if not p.trusted {
+        all = false
+        why = p.why
+      }
+    }
+    Proof("compound", [], all, why)
+  }
+}
+
+private fn one_of(name: String, value: String, accepted: List[String]) -> ! {
+  if not has(accepted, value) {
+    wrong("{name} is \"{value}\", not one of {accepted.join(", ")}")?
+  }
+}
+
+private fn is_domain(s: String) -> Bool {
+  s != "" and s == s.lower() and not s.contains("*") and x509.host_matches(s, s)
+}
+
+// The host of an origin like "https://shop.example:8443"; "" when it isn't
+// one, or isn't https (only localhost may be http).
+private fn origin_host(o: String) -> String {
+  let secure = o.starts_with("https://")
+  if not secure and not o.starts_with("http://") {
+    return ""
+  }
+  let rest = o.slice(if secure { 8 } else { 7 }, o.len())
+  let parts = rest.split(":")
+  let host = parts[0]
+  if not is_domain(host) or parts.len() > 2 {
+    return ""
+  }
+  if parts.len() == 2 {
+    let port = parts[1].to_int() ?? 0
+    // Browsers leave out the usual port.
+    if port < 1 or port > 65535 or "{port}" != parts[1] or port == (if secure { 443 } else { 80 }) {
+      return ""
+    }
+  }
+  if not secure and host != "localhost" and not host.ends_with(".localhost") {
+    return ""
+  }
+  host
+}
+
+// ================================================================ what's sent and stored
+
+/*
+  The person who registers. `id`: 1 to 64 bytes that say nothing about them
+  (a random number, not an email address): devices keep it, and give it back
+  to sign in without a user name.
+*/
+type User {
+  id: Bytes
+
+  // What they sign in with: "marie@shop.example".
+  name: String
+
+  // Their name; "" to show `name`.
+  display_name: String = ""
+}
+
+// What to send to the page, and what to keep.
+type Ceremony {
+  // Add to it what this package doesn't set, an extension say:
+  // `c.options = c.options.with("extensions", ...)`.
+  options: jsonvalue.Value
+
+  session: Session
+
+  // For PublicKeyCredential.parseCreationOptionsFromJSON or
+  // parseRequestOptionsFromJSON, in the page.
+  fn json(self) -> String {
+    self.options.encode()
+  }
+}
+
+/*
+  What the server remembers between the two steps, for one answer: delete
+  it when the answer comes, whether it's good or not. It's plain data:
+  json.encode and json.decode keep it in a database or a cache. Never send
+  it to the browser, or keep it in a cookie that isn't encrypted.
+*/
+type Session {
+  purpose: String = ""
+  challenge: String = ""
+  user_id: String = ""
+  allowed: List[String] = []
+  algorithms: List[Int] = []
+  user_verification: String = "preferred"
+  expires_ms: Int = 0
+
+  // Set it to true for a passkey made without asking, right after a sign-in
+  // with a password (mediation "conditional").
+  conditional: Bool = false
+}
+
+/*
+  A passkey, to store with its owner's account. It holds nothing secret.
+  json.encode and json.decode keep it. Texts of bytes are base64url
+  (`from_text` reads them).
+*/
+type Credential {
+  id: String
+  user_id: String
+
+  // The public key, in COSE as the authenticator gave it.
+  public_key: String
+  algorithm: Int = 0
+  sign_count: Int = 0
+
+  // How to reach it ("usb", "nfc", "ble", "hybrid", "internal"), and where it
+  // is ("platform", "cross-platform", "" when unknown).
+  transports: List[String] = []
+  attachment: String = ""
+
+  // The authenticator's model, its aaguid. Unproven unless
+  // `attestation_trusted`.
+  model: String = "00000000-0000-0000-0000-000000000000"
+
+  // Whether a PIN, a fingerprint or a face was ever checked.
+  user_verified: Bool = false
+
+  // Whether it can be copied to other devices, and is.
+  backup_eligible: Bool = false
+  backed_up: Bool = false
+
+  // The browser says that it works without a user name.
+  discoverable: Bool = false
+
+  // The attestation's format; its type: "none", "self", "basic", "attca"
+  // (TPM), "anonca" (Apple) or "compound"; whether an authority of
+  // `attestation_roots` signed it.
+  attestation: String = "none"
+  attestation_type: String = "none"
+  attestation_trusted: Bool = false
+}
+
+// A good sign-in.
+type SignIn {
+  // Store it in place of the old one.
+  credential: Credential
+  user_id: String
+
+  // A PIN, a fingerprint or a face was checked this time.
+  user_verified: Bool
+
+  // The counter didn't grow (only with `clones` "report").
+  cloned: Bool
+
+  // What extensions gave, from the browser (not signed) and from the
+  // authenticator (signed).
+  extensions: jsonvalue.Value
+  authenticator_extensions: cbor.Value
+}
+
+private fn descriptors(credentials: List[Credential]) -> jsonvalue.Value {
+  var out: List[jsonvalue.Value] = []
+  for c in credentials {
+    var d = jsonvalue.object().string("type", "public-key").string("id", c.id)
+    if c.transports.len() > 0 {
+      d = d.value("transports", jsonvalue.strings(c.transports))
+    }
+    out.push(d.done())
+  }
+  jsonvalue.array(out)
+}
+
+// Without the settings that say nothing.
+private fn tidy(options: jsonvalue.Value, timeout_ms: Int) -> jsonvalue.Value {
+  var o = options
+  if timeout_ms == 0 {
+    o = o.without("timeout")
+  }
+  for key in ["hints", "extensions"] {
+    if (o.get(key) ?? jsonvalue.Null).len() == 0 {
+      o = o.without(key)
+    }
+  }
+  o
+}
+
+// ================================================================ reading the answer
+
+type Answer {
+  id: Bytes
+  response: jsonvalue.Value
+  extensions: jsonvalue.Value
+  transports: List[String]
+  attachment: String
+}
+
+/*
+  The id of the passkey in an answer, to look it up in your database before
+  `finish_sign_in`. Nothing is checked yet.
+*/
+fn credential_id(answer: String) -> String! {
+  if answer.len() > 1048576 {
+    bad("the answer is larger than 1 MB")?
+  }
+  to_text(read_answer(answer)?.id)
+}
+
+private fn read_json(text: String, what: String) -> jsonvalue.Value! {
+  let v = jsonvalue.parse_with(text, jsonvalue.Options(duplicates: "error", max_depth: 32, allow_bom: true)) catch e {
+    return Invalid("webauthn: {what} isn't JSON ({e.message})", {"reason": "malformed"})
+  }
+  if not v.is_object() {
+    bad("{what} isn't a JSON object")?
+  }
+  v
+}
+
+// A field that must be text.
+private fn as_string(v: jsonvalue.Value, key: String) -> String! {
+  match (v.get(key) ?? jsonvalue.Null).as_string() {
+    some(s) -> s
+    none -> {
+      return Invalid("webauthn: \"{key}\" is missing, or isn't text", {"reason": "malformed"})
+    }
+  }
+}
+
+private fn text_bytes(v: jsonvalue.Value, key: String) -> Bytes! {
+  from_text(as_string(v, key)?) catch e {
+    return Invalid("webauthn: \"{key}\" is missing, or isn't base64url", {"reason": "malformed"})
+  }
+}
+
+private fn read_answer(text: String) -> Answer! {
+  let v = read_json(text, "the answer")
+  if as_string(v, "type") != "public-key" {
+    bad("the answer isn't a public key credential")?
+  }
+  let id = text_bytes(v, "id")
+  if v.has("rawId") and text_bytes(v, "rawId") != id {
+    bad("the answer's id and rawId differ")?
+  }
+  if id.len() > 1023 {
+    bad("an id longer than 1023 bytes")?
+  }
+  let response = v.get("response") ?? jsonvalue.Null
+  if not response.is_object() {
+    bad("the answer has no response")?
+  }
+
+  // Only hints: what isn't as expected is left out.
+  var transports: List[String] = []
+  for t in (response.get("transports") ?? jsonvalue.Null).items() {
+    let name = t.as_string() ?? ""
+    if name != "" and name.len() <= 32 and transports.len() < 16 and not has(transports, name) {
+      transports.push(name)
+    }
+  }
+  let attachment = (v.get("authenticatorAttachment") ?? jsonvalue.Null).as_string() ?? ""
+  let place = if has(["platform", "cross-platform"], attachment) { attachment } else { "" }
+  Answer(id, response, v.get("clientExtensionResults") ?? jsonvalue.empty_object(), transports, place)
+}
+
+// ================================================================ CBOR and the authenticator data
+
+private fn cbor_rules() -> cbor.Options {
+  // CTAP2's rules, as far as every authenticator follows them.
+  cbor.Options(duplicates: "error", max_depth: 16, indefinite: false, tags: false)
+}
+
+private fn read_cbor(data: Bytes, what: String) -> cbor.Value! {
+  let v = cbor.decode_with(data, cbor_rules()) catch e {
+    return Invalid("webauthn: {what}: {e.message}", {"reason": "malformed"})
+  }
+  if not v.is_map() {
+    bad("{what} isn't a map")?
+  }
+  v
+}
+
+private fn as_text(v: cbor.Value?, what: String) -> String! {
+  match (v ?? cbor.Null).as_string() {
+    some(s) -> s
+    none -> {
+      return Invalid("webauthn: {what} is missing, or isn't text", {"reason": "malformed"})
+    }
+  }
+}
+
+private fn as_bytes(v: cbor.Value?, what: String) -> Bytes! {
+  match (v ?? cbor.Null).as_bytes() {
+    some(b) -> b
+    none -> {
+      return Invalid("webauthn: {what} is missing, or isn't bytes", {"reason": "malformed"})
+    }
+  }
+}
+
+private fn as_number(v: cbor.Value?, what: String) -> Int! {
+  match (v ?? cbor.Null).as_int() {
+    some(n) -> n
+    none -> {
+      return Invalid("webauthn: {what} is missing, or isn't a whole number", {"reason": "malformed"})
+    }
+  }
+}
+
+// The authenticator data (section 6.1).
+type AuthData {
+  rp_id_hash: Bytes
+  flags: Int
+  sign_count: Int
+
+  // Of a new credential only.
+  aaguid: Bytes
+  credential_id: Bytes
+  public_key: Bytes
+
+  extensions: cbor.Value
+  raw: Bytes
+}
+
+private fn read_auth_data(b: Bytes) -> AuthData! {
+  if b.len() < 37 {
+    bad("the authenticator data is cut short")?
+  }
+  var a = AuthData(b.slice(0, 32), b.byte(32), number(b.slice(33, 37)), nothing(), nothing(), nothing(), cbor.empty_map(), b)
+  var at = 37
+
+  if a.flags & AT != 0 {
+    if b.len() < at + 18 {
+      bad("the authenticator data is cut short")?
+    }
+    a.aaguid = b.slice(at, at + 16)
+    let size = number(b.slice(at + 16, at + 18))
+    at += 18
+    if size == 0 or size > 1023 or b.len() < at + size {
+      bad("a credential id is 1 to 1023 bytes")?
+    }
+    a.credential_id = b.slice(at, at + size)
+    at += size
+    let end = next_map(b, at, "the public key")
+    a.public_key = b.slice(at, end)
+    at = end
+  }
+
+  if a.flags & ED != 0 {
+    let end = next_map(b, at, "the authenticator's extensions")
+    a.extensions = read_cbor(b.slice(at, end), "the authenticator's extensions")
+    at = end
+  }
+  if at != b.len() {
+    bad("{b.len() - at} more bytes after the authenticator data")?
+  }
+  a
+}
+
+// Where the CBOR map that starts at byte `at` ends.
+private fn next_map(b: Bytes, at: Int, what: String) -> Int! {
+  let got = cbor.decode_first(b, at, cbor_rules()) catch e {
+    return Invalid("webauthn: {what}: {e.message}", {"reason": "malformed"})
+  }
+  if not got.value.is_map() {
+    bad("{what} isn't a map")?
+  }
+  got.at
+}
+
+// ================================================================ keys (COSE, RFC 9053)
+
+type Key {
+  algorithm: Int
+  public: x509.PublicKey
+}
+
+private fn read_key(data: Bytes) -> Key! {
+  let v = read_cbor(data, "the public key")
+  let kind = as_number(v.get_int(1), "the key's type")
+  let algorithm = as_number(v.get_int(3), "the key's algorithm")
+
+  if algorithm == ES256 or algorithm == ESP256 {
+    if kind != 2 or as_number(v.get_int(-1), "the key's curve")? != 1 {
+      refuse("algorithm", "an ES256 key that isn't on the curve P-256")?
+    }
+    return Key(algorithm, p256_key(as_bytes(v.get_int(-2), "the key's x")?, as_bytes(v.get_int(-3), "the key's y")?)?)
+  }
+  if algorithm == EDDSA or algorithm == ED25519 {
+    if kind != 1 or as_number(v.get_int(-1), "the key's curve")? != 6 {
+      refuse("algorithm", "an EdDSA key that isn't Ed25519")?
+    }
+    return Key(algorithm, spki(["1.3.101.112"], as_bytes(v.get_int(-2), "the key's x")?)?)
+  }
+  if algorithm == RS256 {
+    if kind != 3 {
+      refuse("algorithm", "an RS256 key that isn't RSA")?
+    }
+    let key = rsa_key(as_bytes(v.get_int(-1), "the key's modulus")?, as_bytes(v.get_int(-2), "the key's exponent")?)
+    if key.bits < 2048 or key.bits > 8192 {
+      refuse("algorithm", "an RSA key of {key.bits} bits: 2048 to 8192 are accepted")?
+    }
+    return Key(algorithm, key)
+  }
+  Unauthorized("webauthn: a key of the kind {algorithm}, which this package can't check", {"reason": "algorithm"})
+}
+
+// Keys are built as certificates hold them, and read by x509: it checks
+// that the point is on the curve, and refuses weak ones.
+private fn p256_key(x: Bytes, y: Bytes) -> x509.PublicKey! {
+  if x.len() != 32 or y.len() != 32 {
+    bad("a P-256 key's x and y are 32 bytes each")?
+  }
+  spki(["1.2.840.10045.2.1", "1.2.840.10045.3.1.7"], byte(4) + x + y)
+}
+
+private fn rsa_key(modulus: Bytes, exponent: Bytes) -> x509.PublicKey! {
+  let numbers = x509.write_der(0x02, positive(modulus)) + x509.write_der(0x02, positive(exponent))
+  spki(["1.2.840.113549.1.1.1"], x509.write_der(0x30, numbers))
+}
+
+private fn spki(algorithm: List[String], key: Bytes) -> x509.PublicKey! {
+  var name = x509.write_oid(algorithm[0])
+  if algorithm.len() > 1 {
+    name = name + x509.write_oid(algorithm[1])?
+  } else if algorithm[0] == "1.2.840.113549.1.1.1" {
+    name = name + x509.write_der(0x05, nothing())
+  }
+  x509.public_key(x509.write_der(0x30, x509.write_der(0x30, name) + x509.write_der(0x03, byte(0) + key))) catch e {
+    return Invalid("webauthn: a public key that isn't one ({e.message})", {"reason": "malformed"})
+  }
+}
+
+private fn byte(n: Int) -> Bytes {
+  Bytes.from_list([n]) ?? nothing()
+}
+
+// The bytes of a positive INTEGER.
+private fn positive(b: Bytes) -> Bytes {
+  let n = without_zeros(b)
+  if n.len() == 0 or n.byte(0) >= 128 { byte(0) + n } else { n }
+}
+
+// ================================================================ attestation formats
+
+// What an attestation signs, and about what.
+type Signed {
+  auth: AuthData
+  key: Key
+  hash: Bytes
+
+  fn data(self) -> Bytes {
+    self.auth.raw + self.hash
+  }
+}
+
+// What an attestation proves: its type, the certificates it came with, and
+// whether they were trusted.
+type Proof {
+  kind: String
+  chain: List[x509.Certificate]
+  trusted: Bool
+  why: String
+}
+
+private fn not_proven(what: String) -> ! {
+  refuse("attestation", "the attestation doesn't hold: {what}")
+}
+
+// The certificates of a statement, the authenticator's first.
+private fn read_chain(statement: cbor.Value) -> List[x509.Certificate]! {
+  let items = (statement.get("x5c") ?? cbor.Null).as_array() ?? []
+  if items.len() == 0 or items.len() > 8 {
+    bad("an attestation holds 1 to 8 certificates")?
+  }
+  var out: List[x509.Certificate] = []
+  for item in items {
+    out.push(x509.parse(as_bytes(item, "a certificate")?)?)
+  }
+  out
+}
+
+// A signature by a certificate's key, whose kind must be the algorithm's.
+private fn check_cert_signature(c: x509.Certificate, algorithm: Int, data: Bytes, signature: Bytes) -> ! {
+  let kind = if algorithm == ES256 or algorithm == ESP256 { "p256" } else if algorithm == EDDSA or algorithm == ED25519 { "ed25519" } else if algorithm == RS256 { "rsa" } else { "" }
+  if kind == "" {
+    refuse("algorithm", "an attestation signed with the algorithm {algorithm}, which this package can't check")?
+  }
+  if c.public_key.kind != kind {
+    not_proven("its certificate has another kind of key")?
+  }
+  if not c.public_key.verify(data, signature) {
+    not_proven("the signature isn't valid")?
+  }
+}
+
+// When a certificate names a model, it must be the answer's.
+private fn check_cert_model(c: x509.Certificate, aaguid: Bytes) -> ! {
+  match c.extension(AAGUID_OID) {
+    some(e) -> {
+      if e.critical {
+        not_proven("its certificate's model is marked critical")?
+      }
+      let d = x509.der(e.value)
+      if d.tag != 0x04 or d.content != aaguid {
+        not_proven("its certificate is for another model")?
+      }
+    }
+    none -> {}
+  }
+}
+
+// Section 8.2.
+private fn check_packed(statement: cbor.Value, s: Signed) -> Proof! {
+  let algorithm = as_number(statement.get("alg"), "the attestation's algorithm")
+  let signature = as_bytes(statement.get("sig"), "the attestation's signature")
+
+  // Signed by the passkey itself.
+  if not statement.has("x5c") {
+    if algorithm != s.key.algorithm {
+      not_proven("its algorithm isn't the passkey's")?
+    }
+    if not s.key.public.verify(s.data(), signature) {
+      not_proven("the signature isn't valid")?
+    }
+    return Proof("self", [], false, "")
+  }
+
+  let chain = read_chain(statement)
+  let c = chain[0]
+  check_cert_signature(c, algorithm, s.data(), signature)?
+
+  // Section 8.2.1.
+  let subject = c.subject
+  if c.version != 3 or subject.get("C").len() != 2 or subject.get("O") == "" or subject.get("CN") == "" {
+    not_proven("its certificate doesn't name the maker, or isn't of version 3")?
+  }
+  if subject.get("OU") != "Authenticator Attestation" {
+    not_proven("its certificate isn't an authenticator's")?
+  }
+  if c.ca {
+    not_proven("its certificate is an authority's")?
+  }
+  check_cert_model(c, s.auth.aaguid)?
+  Proof("basic", chain, false, "")
+}
+
+// Section 8.6: security keys older than WebAuthn.
+private fn check_u2f(statement: cbor.Value, s: Signed) -> Proof! {
+  let chain = read_chain(statement)
+  if chain.len() != 1 {
+    bad("a U2F attestation holds one certificate")?
+  }
+  if s.key.public.kind != "p256" {
+    not_proven("U2F keys are P-256")?
+  }
+  let data = byte(0) + s.auth.rp_id_hash + s.hash + s.auth.credential_id + s.key.public.key
+  check_cert_signature(chain[0], ES256, data, as_bytes(statement.get("sig"), "the attestation's signature")?)?
+  Proof("basic", chain, false, "")
+}
+
+// Section 8.8. The proof is the certificate itself, which holds the hash.
+private fn check_apple(statement: cbor.Value, s: Signed) -> Proof! {
+  let chain = read_chain(statement)
+  let c = chain[0]
+  let e = c.extension("1.2.840.113635.100.8.2") ?? x509.Extension(oid: "", critical: false, value: nothing())
+  let nonce = x509.write_der(0x04, crypto.sha256(s.data()))
+  if e.value != x509.write_der(0x30, x509.write_der(0xA1, nonce)) {
+    not_proven("Apple's certificate is for something else")?
+  }
+  if not c.public_key.same(s.key.public) {
+    not_proven("Apple's certificate is for another key")?
+  }
+  Proof("anonca", chain, false, "")
+}
+
+// ---------------------------------------------------------------- Android (section 8.4)
+
+private fn check_android(statement: cbor.Value, s: Signed, software: Bool) -> Proof! {
+  let chain = read_chain(statement)
+  let c = chain[0]
+  let algorithm = as_number(statement.get("alg"), "the attestation's algorithm")
+  check_cert_signature(c, algorithm, s.data(), as_bytes(statement.get("sig"), "the attestation's signature")?)?
+  if not c.public_key.same(s.key.public) {
+    not_proven("Android's certificate is for another key")?
+  }
+
+  let e = c.extension("1.3.6.1.4.1.11129.2.1.17") ?? x509.Extension(oid: "", critical: false, value: nothing())
+  let about = x509.der(e.value)
+  let items = x509.der_items(about.content)
+  if about.tag != 0x30 or items.len() < 8 {
+    not_proven("Android's certificate doesn't describe the key")?
+  }
+  if items[4].tag != 0x04 or items[4].content != s.hash {
+    not_proven("Android's certificate is for something else")?
+  }
+
+  // What software says about the key, then what the hardware does.
+  let soft = key_rules(items[6])
+  let hard = key_rules(items[7])
+  if soft.all_apps or hard.all_apps {
+    not_proven("the key is open to every app")?
+  }
+  if not (hard.generated or software and soft.generated) {
+    not_proven("the key wasn't made in the device")?
+  }
+  if not (hard.signs or software and soft.signs) {
+    not_proven("the key isn't for signing")?
+  }
+  Proof("basic", chain, false, "")
+}
+
+type KeyRules {
+  signs: Bool = false
+  all_apps: Bool = false
+  generated: Bool = false
+}
+
+// An AuthorizationList: [1] purposes, [600] all applications, [702] origin.
+private fn key_rules(d: x509.Der) -> KeyRules! {
+  var out = KeyRules()
+  if d.tag != 0x30 {
+    not_proven("Android's certificate doesn't describe the key")?
+  }
+  for item in x509.der_items(d.content) {
+    if item.tag & 0xC0 != 0x80 {
+      not_proven("Android's certificate doesn't describe the key")?
+    }
+    if item.number == 1 {
+      for purpose in x509.der_items(x509.der(item.content)?.content) {
+        out.signs = out.signs or x509.der_small_int(purpose, "a purpose")? == 2
+      }
+    } else if item.number == 600 {
+      out.all_apps = true
+    } else if item.number == 702 {
+      out.generated = x509.der_small_int(x509.der(item.content)?, "a key's origin")? == 0
+    }
+  }
+  out
+}
+
+// ---------------------------------------------------------------- TPM (section 8.3)
+
+/*
+  Reads the TPM's structures: numbers are big-endian, sizes come first. Past
+  the end everything is empty; `finish` then fails, so always call it.
+*/
+type Tpm {
+  data: Bytes
+  at: Int = 0
+  n: Int = 0
+  part: Bytes = "".to_bytes()
+  short: Bool = false
+
+  // The next `size` bytes in `part`, and as a number in `n` when they're few.
+  var fn take(self, size: Int) {
+    if self.short or self.at + size > self.data.len() {
+      self.short = true
+      self.part = "".to_bytes()
+      self.n = 0
+      return
+    }
+    self.part = self.data.slice(self.at, self.at + size)
+    self.at += size
+    self.n = if size <= 4 { number(self.part) } else { 0 }
+  }
+
+  // Bytes with their size, in 2 bytes, before them.
+  var fn sized(self) {
+    self.take(2)
+    self.take(self.n)
+  }
+
+  fn finish(self) -> ! {
+    if self.short or self.at != self.data.len() {
+      bad("the TPM's data is cut short, or longer than it says")?
+    }
+  }
+}
+
+private fn check_tpm(statement: cbor.Value, s: Signed) -> Proof! {
+  if as_text(statement.get("ver"), "the TPM's version") != "2.0" {
+    not_proven("only TPM 2.0 is known")?
+  }
+  let algorithm = as_number(statement.get("alg"), "the attestation's algorithm")
+  let signature = as_bytes(statement.get("sig"), "the attestation's signature")
+  let info = as_bytes(statement.get("certInfo"), "the TPM's certInfo")
+  let area = as_bytes(statement.get("pubArea"), "the TPM's pubArea")
+  let chain = read_chain(statement)
+
+  if not tpm_key(area).same(s.key.public) {
+    not_proven("the TPM's key isn't the passkey")?
+  }
+  check_cert_signature(chain[0], algorithm, info, signature)?
+  check_tpm_info(info, area, crypto.sha256(s.data()))?
+  check_tpm_cert(chain[0])?
+  check_cert_model(chain[0], s.auth.aaguid)?
+  Proof("attca", chain, false, "")
+}
+
+// The key in a TPMT_PUBLIC.
+private fn tpm_key(area: Bytes) -> x509.PublicKey! {
+  var t = Tpm(data: area)
+  t.take(2)
+  let kind = t.n
+
+  // The hash behind the key's name, its attributes, its policy.
+  t.take(2)
+  if t.n != 0x000B {
+    not_proven("the TPM names its key with another hash than SHA-256")?
+  }
+  t.take(4)
+  t.sized()
+
+  // A passkey's key signs: it wraps nothing (symmetric is TPM_ALG_NULL), and
+  // may be bound to a scheme and its hash.
+  t.take(2)
+  if t.n != 0x0010 {
+    not_proven("the TPM's key isn't for signing")?
+  }
+  t.take(2)
+  if t.n != 0x0010 {
+    t.take(2)
+  }
+
+  if kind == 0x0001 {
+    t.take(2)
+    t.take(4)
+    let exponent = if t.n == 0 { byte(1) + byte(0) + byte(1) } else { t.part }
+    t.sized()
+    t.finish()?
+    return rsa_key(t.part, exponent)
+  }
+  if kind != 0x0023 {
+    not_proven("the TPM's key is of an unknown kind")?
+  }
+  t.take(2)
+  if t.n != 0x0003 {
+    not_proven("the TPM's key isn't on the curve P-256")?
+  }
+  t.take(2)
+  if t.n != 0x0010 {
+    t.take(2)
+  }
+  t.sized()
+  let x = t.part
+  t.sized()
+  t.finish()?
+  p256_key(x, t.part)
+}
+
+// A TPMS_ATTEST: that this TPM holds the key `area`, for the data `hash`.
+private fn check_tpm_info(info: Bytes, area: Bytes, hash: Bytes) -> ! {
+  var t = Tpm(data: info)
+  t.take(4)
+  if t.n != 0xFF544347 {
+    not_proven("it wasn't made by a TPM")?
+  }
+  t.take(2)
+  if t.n != 0x8017 {
+    not_proven("the TPM certifies something else than a key")?
+  }
+  t.sized()
+  t.sized()
+  if t.part != hash {
+    not_proven("the TPM's proof is for something else")?
+  }
+
+  // The clock and the firmware, then the key's name: its hash.
+  t.take(25)
+  t.sized()
+  if t.part != byte(0) + byte(0x0B) + crypto.sha256(area) {
+    not_proven("the TPM's proof is for another key")?
+  }
+  t.sized()
+  t.finish()?
+}
+
+// Section 8.3.1.
+private fn check_tpm_cert(c: x509.Certificate) -> ! {
+  if c.version != 3 or not c.subject.is_empty() or c.ca or not c.has_basic_constraints {
+    not_proven("the TPM's certificate isn't of the form it must have")?
+  }
+  if not has(c.usages, "2.23.133.8.3") {
+    not_proven("the TPM's certificate isn't for attestation")?
+  }
+
+  // The TPM's maker, model and version.
+  var found = 0
+  for name in c.directory_names {
+    for oid in ["2.23.133.2.1", "2.23.133.2.2", "2.23.133.2.3"] {
+      if name.get(oid) != "" {
+        found += 1
+      }
+    }
+  }
+  if found != 3 {
+    not_proven("the TPM's certificate doesn't name its maker, model and version")?
+  }
+}

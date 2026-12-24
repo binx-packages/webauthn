@@ -1,0 +1,6 @@
+{
+  "name": "webauthn_examples",
+  "dependencies": {
+    "webauthn": ".."
+  }
+}

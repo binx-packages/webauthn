@@ -1,0 +1,133 @@
+/*
+  shop.bx: a whole site with passkeys, in memory. From this folder:
+
+    binx run shop.bx      then open  http://localhost:28461
+
+  Create an account with a passkey, then sign in, with or without the name.
+*/
+
+import base64
+import crypto
+import fs
+import http
+import json
+import sqlite
+import webauthn
+
+let PORT = 28461
+
+let TABLES = """
+  create table people (id text primary key, name text unique not null);
+  create table passkeys (id text primary key, user_id text not null, data text not null);
+  create table ceremonies (token text primary key, name text not null, data text not null);
+"""
+
+private fn site() -> webauthn.Site {
+  webauthn.Site(id: "localhost", name: "Montreal Shop", origins: ["http://localhost:{PORT}"])
+}
+
+// ================================================================ the database
+
+private fn passkeys(db: sqlite.Conn, column: String, value: String) -> List[webauthn.Credential]! {
+  var out: List[webauthn.Credential] = []
+  for row in db.query("select data from passkeys where {column} = ?", [value]) {
+    let c: webauthn.Credential? = json.decode(row.string("data") ?? "")
+    match c {
+      some(x) -> out.push(x)
+      none -> {}
+    }
+  }
+  out
+}
+
+// Remembers a ceremony; the browser gets only a random name for it.
+private fn remember(db: sqlite.Conn, begin: webauthn.Ceremony, name: String) -> http.Response! {
+  let token = base64.url_encode(crypto.random_bytes(32))
+  db.exec("insert into ceremonies (token, name, data) values (?, ?, ?)", [token, name, json.encode(begin.session)])
+  http.text(begin.json()).with_header("Set-Cookie", "ceremony={token}; HttpOnly; SameSite=Strict; Path=/")
+}
+
+type Ceremony {
+  name: String
+  session: webauthn.Session
+}
+
+// Takes it back, once: it's deleted whether the answer is good or not.
+private fn take(db: sqlite.Conn, req: http.Request) -> Ceremony! {
+  let token = (req.header("Cookie") ?? "").replace("ceremony=", "")
+  let row = db.one("delete from ceremonies where token = ? returning name, data", [token])
+  let session: webauthn.Session? = json.decode(row.string("data") ?? "")
+  Ceremony(row.string("name") ?? "", session ?? webauthn.Session())
+}
+
+// ================================================================ the four steps
+
+private fn begin_register(db: sqlite.Conn, req: http.Request) -> http.Response! {
+  // A new account. To add a passkey to an existing one, its owner must be
+  // signed in first.
+  if db.query("select id from people where name = ?", [req.body])?.len() > 0 {
+    return Conflict("the name is taken")
+  }
+  remember(db, site().register(webauthn.User(id: crypto.random_bytes(16), name: req.body), [])?, req.body)
+}
+
+private fn finish_register(db: sqlite.Conn, req: http.Request) -> http.Response! {
+  let c = take(db, req)
+  let passkey = site().finish_registration(c.session, req.body)
+
+  // The primary key refuses a passkey that someone already has.
+  db.transaction(fn(tx: sqlite.Conn) -> ! {
+    tx.exec("insert into people (id, name) values (?, ?)", [passkey.user_id, c.name])
+    tx.exec("insert into passkeys (id, user_id, data) values (?, ?, ?)", [passkey.id, passkey.user_id, json.encode(passkey)])
+  })
+  http.text("Welcome, {c.name}")
+}
+
+private fn begin_sign_in(db: sqlite.Conn, req: http.Request) -> http.Response! {
+  var known: List[webauthn.Credential] = []
+  for row in db.query("select id from people where name = ?", [req.body]) {
+    known = passkeys(db, "user_id", row.string("id") ?? "")
+  }
+
+  // Without a name, or with an unknown one: any passkey of this site.
+  remember(db, site().sign_in(known)?, req.body)
+}
+
+private fn finish_sign_in(db: sqlite.Conn, req: http.Request) -> http.Response! {
+  let c = take(db, req)
+  let known = passkeys(db, "id", webauthn.credential_id(req.body)?)
+  let done = site().finish_sign_in(c.session, req.body, known)
+  db.exec("update passkeys set data = ? where id = ?", [json.encode(done.credential), done.credential.id])
+  let person = db.one("select name from people where id = ?", [done.user_id])
+  http.text("Hello again, {person.string("name") ?? ""}")
+}
+
+private fn route(db: sqlite.Conn, req: http.Request) -> http.Response {
+  if req.method == "GET" {
+    return http.html(fs.read("page.html") catch "page.html is missing")
+  }
+  let result = if req.path == "/register/begin" {
+    begin_register(db, req)
+  } else if req.path == "/register/finish" {
+    finish_register(db, req)
+  } else if req.path == "/sign-in/begin" {
+    begin_sign_in(db, req)
+  } else {
+    finish_sign_in(db, req)
+  }
+  match result {
+    ok(r) -> r
+    err(e) -> {
+      // The reason is for the log, not for the visitor.
+      print("{req.path}: {e.message}")
+      http.text("That didn't work").status(400)
+    }
+  }
+}
+
+fn main() -> ! {
+  let db = sqlite.open(":memory:")
+  db.run(TABLES)
+  print("http://localhost:{PORT}")
+  http.serve(PORT, fn(req: http.Request) -> http.Response { route(db, req) })
+}

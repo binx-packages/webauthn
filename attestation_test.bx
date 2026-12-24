@@ -1,0 +1,448 @@
+/*
+  attestation_test.bx: proofs of an authenticator's model, made here by
+  makers of our own, whole and forged. (The specification's are in
+  spec_test.bx.)
+*/
+
+import cbor
+import crypto
+import jsonvalue
+import webauthn
+import x509
+
+let MODEL = "0123456789abcdef"
+
+private fn bytes(list: List[Int]) -> Bytes {
+  Bytes.from_list(list) ?? "".to_bytes()
+}
+
+// The maker's authority, its authenticator's certificate, the passkey.
+type Maker {
+  root: x509.Certificate
+  root_key: x509.PrivateKey
+  key: x509.PrivateKey
+  passkey: x509.PrivateKey
+  site: webauthn.Site
+}
+
+private fn maker() -> Maker! {
+  let root_key = x509.generate_p256()
+  let root = x509.self_signed(x509.ca_template("Laval Keys Root", 3650)?, root_key)
+  var site = webauthn.Site(id: "shop.example", name: "Shop", origins: ["https://shop.example"], attestation: "direct")
+  site.attestation_roots = [root]
+  Maker(root, root_key, x509.generate_p256()?, x509.generate_p256()?, site)
+}
+
+private fn template() -> x509.Template! {
+  x509.Template(
+    subject: x509.name([["C", "CA"], ["O", "Laval Keys"], ["OU", "Authenticator Attestation"], ["CN", "Laval Key 5"]])?,
+    extensions: [model_extension(MODEL.to_bytes(), false)]
+  )
+}
+
+private fn model_extension(model: Bytes, critical: Bool) -> x509.Extension {
+  x509.Extension(webauthn.AAGUID_OID, critical, x509.write_der(0x04, model))
+}
+
+private fn issue(m: Maker, t: x509.Template) -> x509.Certificate! {
+  x509.issue(t, m.key.public_key()?, m.root, m.root_key)
+}
+
+private fn cose(key: x509.PublicKey) -> Bytes {
+  cbor.map().int_at(1, 2).int_at(3, -7).int_at(-1, 1).bytes_at(-2, key.key.slice(1, 33)).bytes_at(-3, key.key.slice(33, 65)).done().encode()
+}
+
+private fn auth_data(m: Maker) -> Bytes! {
+  crypto.sha256("shop.example".to_bytes()) + bytes([0x45, 0, 0, 0, 0]) + MODEL.to_bytes() + bytes([0, 2, 1, 2]) + cose(m.passkey.public_key()?)
+}
+
+private fn client() -> Bytes {
+  "\{\"type\":\"webauthn.create\",\"challenge\":\"{challenge()}\",\"origin\":\"https://shop.example\"\}".to_bytes()
+}
+
+private fn challenge() -> String {
+  webauthn.to_text("a challenge of 32 bytes for test".to_bytes())
+}
+
+// What every format signs.
+private fn to_sign(m: Maker) -> Bytes! {
+  auth_data(m)? + crypto.sha256(client())
+}
+
+private fn chain(list: List[x509.Certificate]) -> cbor.Value {
+  var out: List[cbor.Value] = []
+  for c in list {
+    out.push(cbor.bytes(c.der))
+  }
+  cbor.array(out)
+}
+
+// "basic true", or the reason it's refused.
+private fn outcome(m: Maker, format: String, statement: cbor.Value) -> String! {
+  let object = cbor.map().string("fmt", format).value("attStmt", statement).bytes("authData", auth_data(m)?).done()
+  let id = webauthn.to_text(bytes([1, 2]))
+  let response = jsonvalue.object().string("clientDataJSON", webauthn.to_text(client())).string("attestationObject", webauthn.to_text(object.encode())).done()
+  let text = jsonvalue.object().string("id", id).string("type", "public-key").value("response", response).done().encode()
+  let session = webauthn.Session(purpose: "register", challenge: challenge(), algorithms: [-7])
+  match m.site.finish_registration(session, text) {
+    ok(c) -> "{c.attestation_type} {c.attestation_trusted}"
+    err(e) -> e.fields["reason"] ?? e.message
+  }
+}
+
+// ================================================================ packed
+
+private fn packed(m: Maker, t: x509.Template) -> cbor.Value! {
+  let c = issue(m, t)
+  cbor.map().int("alg", -7).bytes("sig", m.key.sign(to_sign(m)?)?).value("x5c", chain([c])).done()
+}
+
+fn test_packed() -> ! {
+  var m = maker()
+  let good = packed(m, template()?)
+  assert_eq(outcome(m, "packed", good)?, "basic true")
+
+  // Signed by someone else, for something else, or with another algorithm.
+  let forged = m.passkey.sign(to_sign(m)?)
+  assert_eq(outcome(m, "packed", good.with("sig", cbor.bytes(forged)))?, "attestation")
+  assert_eq(outcome(m, "packed", good.with("sig", cbor.bytes(m.key.sign("else".to_bytes())?)))?, "attestation")
+  assert_eq(outcome(m, "packed", good.with("alg", cbor.int(-257)))?, "attestation")
+  assert_eq(outcome(m, "packed", good.with("alg", cbor.int(-8)))?, "attestation")
+  assert_eq(outcome(m, "packed", good.with("alg", cbor.int(-35)))?, "algorithm")
+  assert_eq(outcome(m, "packed", good.with("alg", cbor.string("ES256")))?, "malformed")
+  assert_eq(outcome(m, "packed", good.without(cbor.string("sig")))?, "malformed")
+  assert_eq(outcome(m, "packed", good.with("x5c", cbor.array([])))?, "malformed")
+  assert_eq(outcome(m, "packed", good.with("x5c", cbor.array([cbor.int(1)])))?, "malformed")
+  assert_eq(outcome(m, "packed", good.with("x5c", cbor.array([cbor.bytes("a".to_bytes())])))?, "malformed")
+  assert_eq(outcome(m, "packed", cbor.array([]))?, "malformed")
+
+  // By an authority that isn't trusted: the type is known, the trust isn't.
+  let stranger = maker()
+  m.site.attestation_roots = [stranger.root]
+  assert_eq(outcome(m, "packed", good)?, "basic false")
+  m.site.require_attestation = true
+  assert_eq(outcome(m, "packed", good)?, "untrusted")
+  assert_eq(outcome(m, "none", cbor.empty_map())?, "untrusted")
+}
+
+fn test_packed_certificates() -> ! {
+  let m = maker()
+  for name in [
+    [["O", "Laval Keys"], ["OU", "Authenticator Attestation"], ["CN", "x"]],
+    [["C", "CA"], ["OU", "Authenticator Attestation"], ["CN", "x"]],
+    [["C", "CA"], ["O", "Laval Keys"], ["OU", "Attestation"], ["CN", "x"]],
+    [["C", "CA"], ["O", "Laval Keys"], ["OU", "Authenticator Attestation"]]
+  ] {
+    var t = template()
+    t.subject = x509.name(name)
+    assert_eq(outcome(m, "packed", packed(m, t)?)?, "attestation")
+  }
+
+  // An authority's, another model's, or a model that isn't one.
+  var t = template()
+  t.ca = true
+  t.key_usages = ["keyCertSign"]
+  assert_eq(outcome(m, "packed", packed(m, t)?)?, "attestation")
+  for e in [model_extension("another model 16".to_bytes(), false), model_extension(MODEL.to_bytes(), true), x509.Extension(webauthn.AAGUID_OID, false, x509.write_der(0x0C, MODEL.to_bytes()))] {
+    t = template()
+    t.extensions = [e]
+    assert_eq(outcome(m, "packed", packed(m, t)?)?, "attestation")
+  }
+  t = template()
+  t.extensions = []
+  assert_eq(outcome(m, "packed", packed(m, t)?)?, "basic true")
+}
+
+fn test_signed_by_itself() -> ! {
+  var m = maker()
+  let good = cbor.map().int("alg", -7).bytes("sig", m.passkey.sign(to_sign(m)?)?).done()
+  assert_eq(outcome(m, "packed", good)?, "self false")
+  assert_eq(outcome(m, "packed", good.with("alg", cbor.int(-9)))?, "attestation")
+  assert_eq(outcome(m, "packed", good.with("sig", cbor.bytes(m.key.sign(to_sign(m)?)?)))?, "attestation")
+  m.site.require_attestation = true
+  assert_eq(outcome(m, "packed", good)?, "untrusted")
+}
+
+fn test_formats() -> ! {
+  var m = maker()
+  assert_eq(outcome(m, "none", cbor.map().int("a", 1).done())?, "attestation")
+  assert_eq(outcome(m, "Packed", cbor.empty_map())?, "attestation")
+  assert_eq(outcome(m, "android-safetynet", cbor.empty_map())?, "attestation")
+  m.site.attestation_formats = ["android-safetynet"]
+  assert_eq(outcome(m, "android-safetynet", cbor.empty_map())?, "attestation")
+  assert_eq(outcome(m, "none", cbor.empty_map())?, "attestation")
+}
+
+// ================================================================ U2F, Apple, several
+
+private fn u2f(m: Maker, prefix: Int) -> cbor.Value! {
+  let data = bytes([prefix]) + crypto.sha256("shop.example".to_bytes()) + crypto.sha256(client()) + bytes([1, 2]) + m.passkey.public_key()?.key
+  cbor.map().bytes("sig", m.key.sign(data)?).value("x5c", chain([issue(m, template()?)?])).done()
+}
+
+fn test_u2f() -> ! {
+  let m = maker()
+  let good = u2f(m, 0)
+  assert_eq(outcome(m, "fido-u2f", good)?, "basic true")
+  assert_eq(outcome(m, "fido-u2f", u2f(m, 5)?)?, "attestation")
+  assert_eq(outcome(m, "fido-u2f", good.with("x5c", chain([issue(m, template()?)?, m.root])))?, "malformed")
+
+  // The maker's key must be P-256.
+  var other = m
+  other.key = x509.generate_ed25519()
+  assert_eq(outcome(other, "fido-u2f", u2f(other, 0)?)?, "attestation")
+}
+
+fn test_u2f_with_another_kind_of_passkey() -> ! {
+  var m = maker()
+  m.passkey = x509.generate_ed25519()
+  let key = m.passkey.public_key()
+  let auth = crypto.sha256("shop.example".to_bytes()) + bytes([0x45, 0, 0, 0, 0]) + MODEL.to_bytes() + bytes([0, 2, 1, 2]) + cbor.map().int_at(1, 1).int_at(3, -8).int_at(-1, 6).bytes_at(-2, key.key).done().encode()
+  let object = cbor.map().string("fmt", "fido-u2f").value("attStmt", u2f(m, 0)?).bytes("authData", auth).done()
+  let response = jsonvalue.object().string("clientDataJSON", webauthn.to_text(client())).string("attestationObject", webauthn.to_text(object.encode())).done()
+  let text = jsonvalue.object().string("id", "AQI").string("type", "public-key").value("response", response).done().encode()
+  match m.site.finish_registration(webauthn.Session(purpose: "register", challenge: challenge(), algorithms: [-8]), text) {
+    ok(_) -> assert(false, "accepted")
+    err(e) -> assert(e.message.contains("U2F keys are P-256"), e.message)
+  }
+}
+
+private fn apple(m: Maker, nonce: Bytes, key: x509.PublicKey) -> cbor.Value! {
+  var t = template()
+  t.extensions = [x509.Extension("1.2.840.113635.100.8.2", false, x509.write_der(0x30, x509.write_der(0xA1, x509.write_der(0x04, nonce))))]
+  cbor.map().value("x5c", chain([x509.issue(t, key, m.root, m.root_key)?])).done()
+}
+
+fn test_apple() -> ! {
+  let m = maker()
+  let nonce = crypto.sha256(to_sign(m)?)
+  assert_eq(outcome(m, "apple", apple(m, nonce, m.passkey.public_key()?)?)?, "anonca true")
+  assert_eq(outcome(m, "apple", apple(m, crypto.sha256("else".to_bytes()), m.passkey.public_key()?)?)?, "attestation")
+  assert_eq(outcome(m, "apple", apple(m, nonce, m.key.public_key()?)?)?, "attestation")
+  let plain = cbor.map().value("x5c", chain([issue(m, template()?)?])).done()
+  assert_eq(outcome(m, "apple", plain)?, "attestation")
+}
+
+private fn part(format: String, statement: cbor.Value) -> cbor.Value {
+  cbor.map().string("fmt", format).value("attStmt", statement).done()
+}
+
+fn test_several_at_once() -> ! {
+  let m = maker()
+  let one = part("packed", packed(m, template()?)?)
+  let two = part("fido-u2f", u2f(m, 0)?)
+  let own = part("packed", cbor.map().int("alg", -7).bytes("sig", m.passkey.sign(to_sign(m)?)?).done())
+  assert_eq(outcome(m, "compound", cbor.array([one, two]))?, "compound true")
+  assert_eq(outcome(m, "compound", cbor.array([one, own]))?, "compound false")
+
+  // One that's forged spoils them all.
+  assert_eq(outcome(m, "compound", cbor.array([one, part("fido-u2f", u2f(m, 5)?)]))?, "attestation")
+  for list in [[one], [one, part("compound", cbor.array([one, two]))], [one, one, one, one, one, one, one, one, one]] {
+    assert_eq(outcome(m, "compound", cbor.array(list))?, "malformed")
+  }
+  assert_eq(outcome(m, "compound", cbor.empty_map())?, "malformed")
+}
+
+// ================================================================ Android
+
+private fn context(number: Int, value: Bytes) -> Bytes {
+  if number < 31 {
+    return x509.write_der(0xA0 | number, value)
+  }
+  let head = bytes([0xBF, 0x80 | (number >> 7), number & 127])
+  let body = x509.write_der(0x04, value)
+  head + body.slice(1, body.len())
+}
+
+private fn small(n: Int) -> Bytes {
+  x509.write_der(0x02, bytes([n]))
+}
+
+// Purposes and origin of an authorization list; -1 leaves one out.
+private fn rules(purpose: Int, origin: Int, all: Bool) -> Bytes {
+  var out = "".to_bytes()
+  if purpose >= 0 {
+    out = out + context(1, x509.write_der(0x31, small(purpose)))
+  }
+  out = out + context(2, small(3))
+  if all {
+    out = out + context(600, bytes([5, 0]))
+  }
+  if origin >= 0 {
+    out = out + context(702, small(origin))
+  }
+  x509.write_der(0x30, out)
+}
+
+private fn android(m: Maker, hash: Bytes, soft: Bytes, hard: Bytes) -> cbor.Value! {
+  let level = x509.write_der(0x0A, bytes([1]))
+  let about = small(3) + level + small(4) + level + x509.write_der(0x04, hash) + bytes([4, 0]) + soft + hard
+  android_of(m, x509.write_der(0x30, about), m.passkey)
+}
+
+private fn android_of(m: Maker, about: Bytes, key: x509.PrivateKey) -> cbor.Value! {
+  var t = template()
+  t.extensions = [x509.Extension("1.3.6.1.4.1.11129.2.1.17", false, about)]
+  let c = x509.issue(t, key.public_key()?, m.root, m.root_key)
+  cbor.map().int("alg", -7).bytes("sig", key.sign(to_sign(m)?)?).value("x5c", chain([c])).done()
+}
+
+fn test_android() -> ! {
+  var m = maker()
+  let hash = crypto.sha256(client())
+  let empty = rules(-1, -1, false)
+  let full = rules(2, 0, false)
+  let good = android(m, hash, empty, full)
+  assert_eq(outcome(m, "android-key", good)?, "basic true")
+
+  // Another challenge, another key.
+  assert_eq(outcome(m, "android-key", android(m, crypto.sha256("else".to_bytes()), empty, full)?)?, "attestation")
+  assert_eq(outcome(m, "android-key", android_of(m, x509.write_der(0x30, small(3)), m.passkey)?)?, "attestation")
+  assert_eq(outcome(m, "android-key", android_of(m, x509.write_der(0x31, small(3)), m.key)?)?, "attestation")
+  assert_eq(outcome(m, "android-key", good.with("sig", cbor.bytes(m.key.sign(to_sign(m)?)?)))?, "attestation")
+
+  // For another use, brought from outside, open to every app.
+  for hard in [rules(3, 0, false), rules(2, 2, false), rules(-1, 0, false), rules(2, -1, false), rules(2, 0, true), small(1), x509.write_der(0x30, small(1))] {
+    assert_eq(outcome(m, "android-key", android(m, hash, empty, hard)?)?, "attestation")
+  }
+  assert_eq(outcome(m, "android-key", android(m, hash, rules(-1, -1, true), full)?)?, "attestation")
+
+  // Kept by software: only when that's accepted.
+  let soft = android(m, hash, full, empty)
+  assert_eq(outcome(m, "android-key", soft)?, "attestation")
+  m.site.android_software = true
+  assert_eq(outcome(m, "android-key", soft)?, "basic true")
+}
+
+// ================================================================ TPM
+
+private fn two(n: Int) -> Bytes {
+  bytes([n >> 8, n & 255])
+}
+
+private fn sized(b: Bytes) -> Bytes {
+  two(b.len()) + b
+}
+
+// A TPMT_PUBLIC for a P-256 key.
+private fn area(key: x509.PublicKey) -> Bytes {
+  two(0x23) + two(0x0B) + bytes([0, 6, 0, 0x72]) + sized("".to_bytes()) + two(0x10) + two(0x10) + two(3) + two(0x10) + sized(key.key.slice(1, 33)) + sized(key.key.slice(33, 65))
+}
+
+private fn info(hash: Bytes, public: Bytes) -> Bytes {
+  attest(bytes([0xFF, 0x54, 0x43, 0x47]) + two(0x8017), hash, two(0x0B) + crypto.sha256(public))
+}
+
+private fn attest(head: Bytes, hash: Bytes, name: Bytes) -> Bytes {
+  var clock: List[Int] = []
+  for _ in 0..25 {
+    clock.push(7)
+  }
+  head + sized(bytes([1])) + sized(hash) + bytes(clock) + sized(name) + sized(bytes([2]))
+}
+
+private fn tpm_template() -> x509.Template! {
+  let device = x509.name([["2.23.133.2.1", "id:4C415641"], ["2.23.133.2.2", "Laval TPM"], ["2.23.133.2.3", "id:01"]])
+  x509.Template(
+    usages: ["2.23.133.8.3"],
+    extensions: [x509.Extension("2.5.29.17", true, x509.write_der(0x30, x509.write_der(0xA4, device.raw)))]
+  )
+}
+
+private fn tpm(m: Maker, t: x509.Template, certified: Bytes, public: Bytes) -> cbor.Value! {
+  cbor.map().string("ver", "2.0").int("alg", -7).bytes("sig", m.key.sign(certified)?).bytes("certInfo", certified).bytes("pubArea", public).value("x5c", chain([issue(m, t)?])).done()
+}
+
+fn test_tpm() -> ! {
+  let m = maker()
+  let hash = crypto.sha256(to_sign(m)?)
+  let public = area(m.passkey.public_key()?)
+  let fact = info(hash, public)
+  let t = tpm_template()
+  let good = tpm(m, t, fact, public)
+  assert_eq(outcome(m, "tpm", good)?, "attca true")
+  assert_eq(outcome(m, "tpm", good.with("ver", cbor.string("1.2")))?, "attestation")
+  assert_eq(outcome(m, "tpm", good.with("sig", cbor.bytes(m.passkey.sign(fact)?)))?, "attestation")
+  assert_eq(outcome(m, "tpm", good.without(cbor.string("certInfo")))?, "malformed")
+
+  // Not from a TPM, not about a key, about something or someone else.
+  let magic = bytes([0xFF, 0x54, 0x43, 0x47])
+  let name = two(0x0B) + crypto.sha256(public)
+  let facts = [
+    attest(bytes([0, 0x54, 0x43, 0x47]) + two(0x8017), hash, name),
+    attest(magic + two(0x8018), hash, name),
+    info(crypto.sha256("else".to_bytes()), public),
+    info(hash, area(m.key.public_key()?))
+  ]
+  for f in facts {
+    assert_eq(outcome(m, "tpm", tpm(m, t, f, public)?)?, "attestation")
+  }
+  assert_eq(outcome(m, "tpm", tpm(m, t, fact, area(m.key.public_key()?))?)?, "attestation")
+  assert_eq(outcome(m, "tpm", tpm(m, t, fact + bytes([0]), public)?)?, "malformed")
+  for n in 0..fact.len() {
+    let said = outcome(m, "tpm", tpm(m, t, fact.slice(0, n), public)?)
+    assert(said == "attestation" or said == "malformed", "{n}: {said}")
+  }
+}
+
+fn test_tpm_keys() -> ! {
+  let m = maker()
+  let hash = crypto.sha256(to_sign(m)?)
+  let key = m.passkey.public_key()?.key
+  let x = sized(key.slice(1, 33))
+  let y = sized(key.slice(33, 65))
+  let plain = two(0x23) + two(0x0B) + bytes([0, 6, 0, 0x72]) + sized("".to_bytes())
+  let empty = two(0x10)
+
+  // Bound to ECDSA with SHA-256, and to a key derivation: also fine.
+  let bound = plain + empty + two(0x18) + two(0x0B) + two(3) + two(0x20) + two(0x0B) + x + y
+  assert_eq(outcome(m, "tpm", tpm(m, tpm_template()?, info(hash, bound), bound)?)?, "attca true")
+
+  let cases = [
+    two(0x23) + two(0x04) + bytes([0, 6, 0, 0x72]) + sized("".to_bytes()) + empty + empty + two(3) + empty + x + y,
+    plain + two(0x06) + empty + two(3) + empty + x + y,
+    plain + empty + empty + two(4) + empty + x + y,
+    two(0x08) + two(0x0B) + bytes([0, 6, 0, 0x72]) + sized("".to_bytes()) + empty + empty + two(3) + empty + x + y
+  ]
+  for public in cases {
+    assert_eq(outcome(m, "tpm", tpm(m, tpm_template()?, info(hash, public), public)?)?, "attestation")
+  }
+  let whole = area(m.passkey.public_key()?)
+  for public in [whole + bytes([0]), whole.slice(0, whole.len() - 1), "".to_bytes()] {
+    let said = outcome(m, "tpm", tpm(m, tpm_template()?, info(hash, public), public)?)
+    assert(said == "malformed" or said == "attestation", said)
+  }
+
+  // An RSA key, with the exponent written (65537) or left as 0.
+  for exponent in [bytes([0, 0, 0, 0]), bytes([0, 1, 0, 1])] {
+    var modulus = [0x81]
+    for _ in 0..255 {
+      modulus.push(3)
+    }
+    let rsa = two(1) + two(0x0B) + bytes([0, 6, 0, 0x72]) + sized("".to_bytes()) + empty + empty + two(2048) + exponent + sized(bytes(modulus))
+    let read = webauthn.tpm_key(rsa)
+    assert_eq(read.text(), "RSA 2048")
+    assert(read.key.hex().ends_with("0203010001"), "the exponent")
+  }
+}
+
+fn test_tpm_certificates() -> ! {
+  let m = maker()
+  let public = area(m.passkey.public_key()?)
+  let fact = info(crypto.sha256(to_sign(m)?), public)
+  let good = tpm_template()
+
+  var t = good
+  t.subject = x509.name([["CN", "x"]])
+  assert_eq(outcome(m, "tpm", tpm(m, t, fact, public)?)?, "attestation")
+  t = good
+  t.usages = ["server"]
+  assert_eq(outcome(m, "tpm", tpm(m, t, fact, public)?)?, "attestation")
+  t = good
+  t.extensions.push(model_extension("another model 16".to_bytes(), false))
+  assert_eq(outcome(m, "tpm", tpm(m, t, fact, public)?)?, "attestation")
+  t = good
+  let device = x509.name([["2.23.133.2.1", "id:4C415641"], ["2.23.133.2.2", "Laval TPM"]])
+  t.extensions = [x509.Extension("2.5.29.17", true, x509.write_der(0x30, x509.write_der(0xA4, device.raw)))]
+  assert_eq(outcome(m, "tpm", tpm(m, t, fact, public)?)?, "attestation")
+}

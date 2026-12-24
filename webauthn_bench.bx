@@ -1,0 +1,112 @@
+/*
+  webauthn_bench.bx: benchmarks (binx bench). The same work as go-webauthn
+  in bench/go, on the specification's examples (testdata/spec.txt).
+  README.md has the numbers.
+*/
+
+import cbor
+import fs
+import webauthn
+
+private fn unhex(text: String) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..text.len() / 2 {
+    out.push(digit(text.byte(2 * i)) * 16 + digit(text.byte(2 * i + 1)))
+  }
+  Bytes.from_list(out) ?? "".to_bytes()
+}
+
+private fn digit(c: Int) -> Int {
+  if c >= 97 { c - 87 } else { c - 48 }
+}
+
+private fn text(hex: String) -> String {
+  webauthn.to_text(unhex(hex))
+}
+
+private fn site() -> webauthn.Site {
+  webauthn.Site(id: "example.org", name: "Example", origins: ["https://example.org"], now_ms: 1_800_000_000_000)
+}
+
+// The example `name` of the specification, in its parts.
+private fn example(name: String) -> List[String] {
+  for line in (fs.read("testdata/spec.txt") catch "").split("\n") {
+    if line.starts_with("case {name}|") {
+      return line.split("|")
+    }
+  }
+  []
+}
+
+private fn register_100(name: String) -> Int {
+  let p = example(name)
+  let s = site()
+  let session = webauthn.Session(purpose: "register", challenge: text(p[1]), user_id: "MDEy", algorithms: s.algorithms)
+  let id = text(p[8])
+  let answer = "\{\"id\":\"{id}\",\"rawId\":\"{id}\",\"type\":\"public-key\",\"response\":\{\"clientDataJSON\":\"{text(p[2])}\",\"attestationObject\":\"{text(p[3])}\"\}\}"
+  var good = 0
+  for _ in 0..100 {
+    match s.finish_registration(session, answer) {
+      ok(_) -> good += 1
+      err(_) -> {}
+    }
+  }
+  good
+}
+
+fn bench_register_none_100() -> Int {
+  register_100("none-es256")
+}
+
+fn bench_register_packed_100() -> Int {
+  register_100("packed-es256")
+}
+
+private fn sign_in_100(name: String, algorithm: Int) -> Int {
+  let p = example(name)
+  let s = site()
+  let id = text(p[8])
+  let object = cbor.decode(unhex(p[3])) catch cbor.Null
+  let auth = (object.get("authData") ?? cbor.Null).as_bytes() ?? "".to_bytes()
+  let key = auth.slice(55 + id_size(auth), auth.len())
+  let c = webauthn.Credential(id: id, user_id: "MDEy", public_key: webauthn.to_text(key), algorithm: algorithm, backup_eligible: auth.byte(32) & webauthn.BE != 0)
+  let session = webauthn.Session(purpose: "sign-in", challenge: text(p[4]), user_id: "MDEy", allowed: [id])
+  let answer = "\{\"id\":\"{id}\",\"rawId\":\"{id}\",\"type\":\"public-key\",\"response\":\{\"clientDataJSON\":\"{text(p[5])}\",\"authenticatorData\":\"{text(p[6])}\",\"signature\":\"{text(p[7])}\"\}\}"
+  var good = 0
+  for _ in 0..100 {
+    match s.finish_sign_in(session, answer, [c]) {
+      ok(_) -> good += 1
+      err(_) -> {}
+    }
+  }
+  good
+}
+
+private fn id_size(auth: Bytes) -> Int {
+  auth.byte(53) * 256 + auth.byte(54)
+}
+
+fn bench_sign_in_es256_100() -> Int {
+  sign_in_100("none-es256", webauthn.ES256)
+}
+
+fn bench_sign_in_rs256_100() -> Int {
+  sign_in_100("packed-rs256", webauthn.RS256)
+}
+
+fn bench_sign_in_ed25519_100() -> Int {
+  sign_in_100("packed-eddsa", webauthn.EDDSA)
+}
+
+fn bench_begin_sign_in_1000() -> Int {
+  let s = site()
+  let c = webauthn.Credential(id: "AQIDBAUGBwg", user_id: "MDEy", public_key: "")
+  var sum = 0
+  for _ in 0..1000 {
+    match s.sign_in([c]) {
+      ok(b) -> sum += b.json().len()
+      err(_) -> {}
+    }
+  }
+  sum
+}

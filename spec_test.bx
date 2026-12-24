@@ -1,0 +1,130 @@
+/*
+  spec_test.bx: the test vectors of the specification (section 16), read
+  from testdata/spec.txt, which tools/make_testdata.py writes.
+*/
+
+import fs
+import jsonvalue
+import webauthn
+import x509
+
+private fn unhex(text: String) -> Bytes {
+  let digits = "0123456789abcdef"
+  var out: List[Int] = []
+  for i in 0..text.len() / 2 {
+    out.push((digits.find(text.slice(2 * i, 2 * i + 1)) ?? 0) * 16 + (digits.find(text.slice(2 * i + 1, 2 * i + 2)) ?? 0))
+  }
+  Bytes.from_list(out) ?? "".to_bytes()
+}
+
+private fn text(hex: String) -> String {
+  webauthn.to_text(unhex(hex))
+}
+
+private fn site(root: x509.Certificate) -> webauthn.Site {
+  webauthn.Site(
+    id: "example.org",
+    name: "Example",
+    origins: ["https://example.org"],
+    cross_origin: true,
+    top_origins: ["https://example.com"],
+    attestation: "direct",
+    attestation_roots: [root],
+    now_ms: 1_800_000_000_000
+  )
+}
+
+// What the specification's examples must give: the attestation's type and
+// whether it's trusted, or the reason they're refused.
+private fn expected(name: String) -> String {
+  let all = {
+    "none-es256": "none false",
+    "packed-self-es256": "self false",
+    "none-es256-crossOrigin": "none false",
+    "none-es256-topOrigin": "none false",
+    "none-es256-long-credential-id": "none false",
+    "packed-es256": "basic true",
+    "packed-rs256": "basic true",
+    "packed-eddsa": "basic true",
+    "tpm-es256": "attca true",
+    "android-key-es256": "basic true",
+    "apple-es256": "anonca true",
+    "fido-u2f-es256": "basic true",
+
+    // Kinds of keys that std/crypto can't check.
+    "packed-es384": "algorithm",
+    "packed-es512": "algorithm",
+    "packed-ed448": "algorithm"
+  }
+  all[name] ?? "?"
+}
+
+fn test_every_example() -> ! {
+  var root = x509.Certificate()
+  var count = 0
+  for line in fs.read("testdata/spec.txt").trim().split("\n") {
+    if line.starts_with("root ") {
+      root = x509.parse(unhex(line.slice(5, line.len())))
+      continue
+    }
+    let p = line.split("|")
+    let name = p[0].slice(5, p[0].len())
+    let s = site(root)
+
+    let user = webauthn.to_text("0123456789".to_bytes())
+    let session = webauthn.Session(purpose: "register", challenge: text(p[1]), user_id: user, algorithms: s.algorithms)
+    let id = text(p[8])
+    let answer = "\{\"id\":\"{id}\",\"rawId\":\"{id}\",\"type\":\"public-key\",\"response\":\{\"clientDataJSON\":\"{text(p[2])}\",\"attestationObject\":\"{text(p[3])}\"\}\}"
+    count += 1
+    let c = s.finish_registration(session, answer) catch e {
+      assert_eq("{name}: {e.fields["reason"] ?? ""} {e.message}", "{name}: {expected(name)} {e.message}")
+      continue
+    }
+    assert_eq("{name}: {c.attestation_type} {c.attestation_trusted}", "{name}: {expected(name)}")
+
+    let again = webauthn.Session(purpose: "sign-in", challenge: text(p[4]), user_id: user, allowed: [c.id])
+    let signed = "\{\"id\":\"{id}\",\"type\":\"public-key\",\"response\":\{\"clientDataJSON\":\"{text(p[5])}\",\"authenticatorData\":\"{text(p[6])}\",\"signature\":\"{text(p[7])}\"\}\}"
+    let done = s.finish_sign_in(again, signed, [c])
+    assert_eq(done.credential.id, c.id)
+    assert(not done.cloned, "no counter")
+  }
+  assert_eq(count, 15)
+}
+
+// One byte in 7 of every example's attestation changed, one at a time: an
+// authority's proof never survives it. (U2F signs neither the model nor the
+// counter and flags, so those may change: section 8.6.)
+fn test_changed_attestations() -> ! {
+  var root = x509.Certificate()
+  var accepted = 0
+  for line in fs.read("testdata/spec.txt").trim().split("\n") {
+    if line.starts_with("root ") {
+      root = x509.parse(unhex(line.slice(5, line.len())))
+      continue
+    }
+    let p = line.split("|")
+    if not expected(p[0].slice(5, p[0].len())).ends_with("true") {
+      continue
+    }
+    var s = site(root)
+    s.require_attestation = true
+    let session = webauthn.Session(purpose: "register", challenge: text(p[1]), algorithms: s.algorithms)
+    let object = unhex(p[3])
+    for k in 0..object.len() / 7 {
+      let i = k * 7
+      let one = Bytes.from_list([object.byte(i) ^ 1]) ?? object
+      let changed = object.slice(0, i) + one + object.slice(i + 1, object.len())
+      let response = jsonvalue.object().string("clientDataJSON", text(p[2])).string("attestationObject", webauthn.to_text(changed)).done()
+      let answer = jsonvalue.object().string("id", text(p[8])).string("type", "public-key").value("response", response).done().encode()
+      match s.finish_registration(session, answer) {
+        ok(_) -> {
+          assert_eq("{p[0]} {i}", "case fido-u2f-es256 {i}")
+          accepted += 1
+        }
+        err(_) -> {}
+      }
+    }
+  }
+
+  assert(accepted > 0 and accepted <= 4, "{accepted}")
+}
