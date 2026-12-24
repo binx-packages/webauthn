@@ -108,7 +108,7 @@ fn test_packed() -> ! {
   assert_eq(outcome(m, "packed", good.with("sig", cbor.bytes(m.key.sign("else".to_bytes())?)))?, "attestation")
   assert_eq(outcome(m, "packed", good.with("alg", cbor.int(-257)))?, "attestation")
   assert_eq(outcome(m, "packed", good.with("alg", cbor.int(-8)))?, "attestation")
-  assert_eq(outcome(m, "packed", good.with("alg", cbor.int(-35)))?, "algorithm")
+  assert_eq(outcome(m, "packed", good.with("alg", cbor.int(-36)))?, "algorithm")
   assert_eq(outcome(m, "packed", good.with("alg", cbor.string("ES256")))?, "malformed")
   assert_eq(outcome(m, "packed", good.without(cbor.string("sig")))?, "malformed")
   assert_eq(outcome(m, "packed", good.with("x5c", cbor.array([])))?, "malformed")
@@ -401,12 +401,18 @@ fn test_tpm_keys() -> ! {
   let cases = [
     two(0x23) + two(0x04) + bytes([0, 6, 0, 0x72]) + sized("".to_bytes()) + empty + empty + two(3) + empty + x + y,
     plain + two(0x06) + empty + two(3) + empty + x + y,
-    plain + empty + empty + two(4) + empty + x + y,
+    plain + empty + empty + two(5) + empty + x + y,
     two(0x08) + two(0x0B) + bytes([0, 6, 0, 0x72]) + sized("".to_bytes()) + empty + empty + two(3) + empty + x + y
   ]
   for public in cases {
     assert_eq(outcome(m, "tpm", tpm(m, tpm_template()?, info(hash, public), public)?)?, "attestation")
   }
+
+  // A key on P-384.
+  let large = x509.generate_p384()?.public_key()
+  let on_384 = plain + empty + empty + two(4) + empty + sized(large.key.slice(1, 49)) + sized(large.key.slice(49, 97))
+  assert(webauthn.tpm_key(on_384)?.same(large), "P-384")
+
   let whole = area(m.passkey.public_key()?)
   for public in [whole + bytes([0]), whole.slice(0, whole.len() - 1), "".to_bytes()] {
     let said = outcome(m, "tpm", tpm(m, tpm_template()?, info(hash, public), public)?)

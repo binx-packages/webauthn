@@ -20,7 +20,7 @@ let done = site.finish_sign_in(session, answer, her_passkeys)
 ```
 
 - **Every check of the specification**: the challenge, the page (origin), the site (rp id), pages inside others, presence and verification, backup flags, the signature, the counter, whose passkey it is.
-- **ES256, EdDSA (Ed25519) and RS256** keys, which is what passkeys use.
+- **ES256, EdDSA (Ed25519) and RS256** keys, which is what passkeys use; and when you ask for them, ES384, RS384, RS512, PS256, PS384 and PS512.
 - **Attestation**, when you must know the authenticator's model: `none`, `packed`, `fido-u2f`, `tpm`, `android-key`, `apple` and `compound`, checked against the makers' authorities you give.
 - **Sign-in without a user name**, passkeys made without asking (conditional), related origins, keys from the older U2F.
 - The specification's own examples pass, and 31,738 answers were compared with [go-webauthn](https://github.com/go-webauthn/webauthn).
@@ -105,7 +105,7 @@ It holds nothing secret. `json.encode` and `json.decode` keep it, or give each f
 | `origins` | | The pages that may use the passkeys, exactly as browsers write them: `"https://shop.example"`, `"http://localhost:3000"`. They must be on `id`, and `https` except on localhost |
 | `related` | none | Pages on other domains, and apps (`"android:apk-key-hash:..."`). Serve `site.related_origins()` at `/.well-known/webauthn` |
 | `cross_origin`, `top_origins` | `false`, none | Accept pages shown inside another site's, and which sites |
-| `algorithms` | EdDSA, ES256, RS256 | Also `webauthn.ED25519` and `webauthn.ESP256`, the newer numbers of the same two |
+| `algorithms` | EdDSA, ES256, RS256 | Also `webauthn.ES384`, `RS384`, `RS512`, `PS256`, `PS384` and `PS512`; and `webauthn.ED25519`, `ESP256` and `ESP384`, the newer numbers of EdDSA, ES256 and ES384 |
 | `user_verification` | `"preferred"` | `"required"` when a passkey alone signs in; `"discouraged"` |
 | `resident_key` | `"preferred"` | `"required"` for sign-ins without a name; `"discouraged"` |
 | `attachment`, `hints` | any | `"platform"` or `"cross-platform"`; `"security-key"`, `"client-device"`, `"hybrid"` |
@@ -139,7 +139,7 @@ It holds nothing secret. `json.encode` and `json.decode` keep it, or give each f
 
 ## Tested against
 
-- **The specification's 15 examples** (section 16): 12 are accepted, attestation chains included; the 3 with P-384, P-521 and Ed448 keys are refused, as those can't be checked here.
+- **The specification's 15 examples** (section 16): 13 are accepted, attestation chains included; the 2 with P-521 and Ed448 keys are refused, as those can't be checked here.
 - **go-webauthn 0.18.2**: 31,738 answers, made with random mistakes or by damaging the specification's. 30,121 got the same verdict. This package refuses 1,349 that go-webauthn accepts: points that aren't on the curve, keys written twice, `https://shop.example:443` for `https://shop.example`, answers that aren't UTF-8. It accepts 268 that go-webauthn refuses: go-webauthn knows Google's and Apple's roots and a list of TPM makers, where this package reports `attestation_trusted: false` until you give the roots, and it reads the old `tokenBinding`, which the specification no longer has.
 - **Chrome**, without a window and with its virtual authenticator, on the example site: `node tools/browser_test.mjs`.
 - Attacks, in the tests: other pages and sites, replays, altered signatures, someone else's passkey, wrong algorithms, forged proofs, every cut of the data.
@@ -153,18 +153,18 @@ The same work in BinX and with go-webauthn 0.18.2, on the specification's exampl
 | Benchmark, 100 times | BinX | BinX `--unchecked` | Go |
 |---|---|---|---|
 | finish a registration, no attestation | 13 ms | 8 ms | 1.4 ms |
-| finish a registration, packed attestation | 153 ms | 84 ms | 9 ms |
-| finish a sign-in, ES256 | 79 ms | 68 ms | 8 ms |
+| finish a registration, packed attestation | 22 ms | 21 ms | 9 ms |
+| finish a sign-in, ES256 | 16 ms | 11 ms | 8 ms |
 | finish a sign-in, RS256 | 28 ms | 28 ms | 16 ms |
 | finish a sign-in, Ed25519 | 15 ms | 15 ms | 6 ms |
 | begin a sign-in, 1000 times | 8 ms | 8 ms | 2 ms |
 
-A sign-in takes under a millisecond. For ES256 nearly all of it is `std/crypto`'s P-256 arithmetic, where Go has assembly.
+A sign-in takes a fraction of a millisecond.
 
 ## Not here
 
-- **ES384, ES512, PS256, Ed448 and ML-DSA** keys, and attestations signed with SHA-1 (RS1), which older Windows TPMs use: `std/crypto` can't check them. They're refused.
-- **Trusting Apple's attestation**: its authorities sign with P-384, so `attestation_trusted` stays false.
+- **ES512, Ed448 and ML-DSA** keys, and attestations signed with SHA-1 (RS1), which older Windows TPMs use: `std/crypto` can't check them. They're refused.
+- Apple's root certificate: give it in `attestation_roots`, as any maker's. Its authorities' P-384 signatures can be checked, but this wasn't tried with a real iPhone's answer.
 - The FIDO Metadata Service: give the makers' certificates in `attestation_roots`. Revoked models aren't looked up.
 - `android-safetynet`, which Google ended.
 

@@ -28,6 +28,7 @@ private fn site(root: x509.Certificate) -> webauthn.Site {
     origins: ["https://example.org"],
     cross_origin: true,
     top_origins: ["https://example.com"],
+    algorithms: [-8, -7, -257, -35],
     attestation: "direct",
     attestation_roots: [root],
     now_ms: 1_800_000_000_000
@@ -50,9 +51,9 @@ private fn expected(name: String) -> String {
     "android-key-es256": "basic true",
     "apple-es256": "anonca true",
     "fido-u2f-es256": "basic true",
+    "packed-es384": "basic true",
 
     // Kinds of keys that std/crypto can't check.
-    "packed-es384": "algorithm",
     "packed-es512": "algorithm",
     "packed-ed448": "algorithm"
   }
