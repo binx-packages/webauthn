@@ -63,6 +63,9 @@ private fn cose_key(key: x509.PublicKey, algorithm: Int) -> Bytes! {
   if key.kind == "p384" {
     return cbor.map().int_at(1, 2).int_at(3, algorithm).int_at(-1, 2).bytes_at(-2, key.key.slice(1, 49)).bytes_at(-3, key.key.slice(49, 97)).done().encode()
   }
+  if key.kind == "p521" {
+    return cbor.map().int_at(1, 2).int_at(3, algorithm).int_at(-1, 3).bytes_at(-2, key.key.slice(1, 67)).bytes_at(-3, key.key.slice(67, 133)).done().encode()
+  }
   if key.kind == "ed25519" {
     return cbor.map().int_at(1, 1).int_at(3, algorithm).int_at(-1, 6).bytes_at(-2, key.key).done().encode()
   }
@@ -228,12 +231,15 @@ private fn key_for(algorithm: Int) -> x509.PrivateKey! {
   if algorithm == webauthn.ES384 or algorithm == webauthn.ESP384 {
     return x509.generate_p384()
   }
+  if algorithm == webauthn.ES512 or algorithm == webauthn.ESP512 {
+    return x509.generate_p521()
+  }
   x509.private_key_pem(fs.read("testdata/rsa.pem"))
 }
 
 fn test_every_algorithm() -> ! {
   let rsa = [webauthn.RS256, webauthn.RS384, webauthn.RS512, webauthn.PS256, webauthn.PS384, webauthn.PS512]
-  for algorithm in [webauthn.EDDSA, webauthn.ED25519, webauthn.ES256, webauthn.ESP256, webauthn.ES384, webauthn.ESP384, -257, -258, -259, -37, -38, -39] {
+  for algorithm in [webauthn.EDDSA, webauthn.ED25519, webauthn.ES256, webauthn.ESP256, webauthn.ES384, webauthn.ESP384, webauthn.ES512, webauthn.ESP512, -257, -258, -259, -37, -38, -39] {
     let key = key_for(algorithm)
     var s = site()
     s.algorithms = [algorithm]
@@ -330,8 +336,8 @@ fn test_settings_are_checked() {
   s.algorithms = []
   cases["no algorithm"] = s
   s = good
-  s.algorithms = [-36]
-  cases["the algorithm -36"] = s
+  s.algorithms = [-53]
+  cases["the algorithm -53"] = s
   s = good
   s.user_verification = "always"
   cases["user_verification is \"always\""] = s
@@ -688,7 +694,8 @@ fn test_wrong_algorithms() -> ! {
   let cases = [
     // The algorithm of one kind of key, over another kind.
     "algorithm", "algorithm", "algorithm", "algorithm", "algorithm", "algorithm", "algorithm", "algorithm",
-    "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed"
+    "algorithm",
+    "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed"
   ]
   let keys = [
     cbor.map().int_at(1, 3).int_at(3, -7).int_at(-1, 1).bytes_at(-2, x).bytes_at(-3, y).done(),
@@ -699,8 +706,10 @@ fn test_wrong_algorithms() -> ! {
     cbor.map().int_at(1, 3).int_at(3, -257).bytes_at(-1, bytes([0x81]) + x + y + bytes([1])).bytes_at(-2, bytes([1, 0, 1])).done(),
     cbor.map().int_at(1, 2).int_at(3, -35).int_at(-1, 1).bytes_at(-2, x).bytes_at(-3, y).done(),
     cbor.map().int_at(1, 2).int_at(3, -37).bytes_at(-1, x).bytes_at(-2, bytes([1, 0, 1])).done(),
+    cbor.map().int_at(1, 2).int_at(3, -36).int_at(-1, 2).bytes_at(-2, x).bytes_at(-3, y).done(),
 
     // Not on the curve, cut, too long, missing, of another type, weak.
+    cbor.map().int_at(1, 2).int_at(3, -36).int_at(-1, 3).bytes_at(-2, x).bytes_at(-3, y).done(),
     cbor.map().int_at(1, 2).int_at(3, -35).int_at(-1, 2).bytes_at(-2, x).bytes_at(-3, y).done(),
     good.with_value(cbor.int(-3), cbor.bytes(x)),
     good.with_value(cbor.int(-2), cbor.bytes(x.slice(0, 31))),

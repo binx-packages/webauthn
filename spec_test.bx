@@ -28,7 +28,7 @@ private fn site(root: x509.Certificate) -> webauthn.Site {
     origins: ["https://example.org"],
     cross_origin: true,
     top_origins: ["https://example.com"],
-    algorithms: [-8, -7, -257, -35],
+    algorithms: [-8, -7, -257, -35, -36],
     attestation: "direct",
     attestation_roots: [root],
     now_ms: 1_800_000_000_000
@@ -52,9 +52,9 @@ private fn expected(name: String) -> String {
     "apple-es256": "anonca true",
     "fido-u2f-es256": "basic true",
     "packed-es384": "basic true",
+    "packed-es512": "basic true",
 
-    // Kinds of keys that std/crypto can't check.
-    "packed-es512": "algorithm",
+    // A kind of key that std/crypto can't check.
     "packed-ed448": "algorithm"
   }
   all[name] ?? "?"
