@@ -13,8 +13,8 @@
     },
     "github.com/binx-packages/x509": {
       "version": "main",
-      "commit": "c949549a8623cd3e2d04ca7a443fb0ffc09f00ff",
-      "sha256": "96a5e7ada59125f828393e15b3ebf62dbc49323acfb598c53d363979ea836a01"
+      "commit": "c2f2a2d42c7676b8204af0daaeefb6fabfa609dc",
+      "sha256": "677d8a37a0547b621944bf4a8b243159750a2ccee3c22eb4b9dc61c0090505ef"
     }
   }
 }
