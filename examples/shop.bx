@@ -26,11 +26,20 @@ private fn site() -> webauthn.Site {
   webauthn.Site(id: "localhost", name: "Montreal Shop", origins: ["http://localhost:{PORT}"])
 }
 
+// The page, a file of ours beside this program: `@trusted` says that its text
+// is safe as HTML.
+@trusted(html)
+private fn page() -> String {
+  fs.read("page.html") catch "page.html is missing"
+}
+
 // ================================================================ the database
 
-private fn passkeys(db: sqlite.Conn, column: String, value: String) -> List[webauthn.Credential]! {
+// The passkeys a query finds. `@sql`: only SQL this program wrote is taken.
+@sql(query)
+private fn passkeys(db: sqlite.Conn, query: String, value: String) -> List[webauthn.Credential]! {
   var out: List[webauthn.Credential] = []
-  for row in db.query("select data from passkeys where {column} = ?", [value]) {
+  for row in db.query(query, [value]) {
     let c: webauthn.Credential? = json.decode(row.string("data") ?? "")
     match c {
       some(x) -> out.push(x)
@@ -86,7 +95,7 @@ private fn finish_register(db: sqlite.Conn, req: http.Request) -> http.Response!
 private fn begin_sign_in(db: sqlite.Conn, req: http.Request) -> http.Response! {
   var known: List[webauthn.Credential] = []
   for row in db.query("select id from people where name = ?", [req.body]) {
-    known = passkeys(db, "user_id", row.string("id") ?? "")
+    known = passkeys(db, "select data from passkeys where user_id = ?", row.string("id") ?? "")
   }
 
   // Without a name, or with an unknown one: any passkey of this site.
@@ -95,7 +104,7 @@ private fn begin_sign_in(db: sqlite.Conn, req: http.Request) -> http.Response! {
 
 private fn finish_sign_in(db: sqlite.Conn, req: http.Request) -> http.Response! {
   let c = take(db, req)
-  let known = passkeys(db, "id", webauthn.credential_id(req.body)?)
+  let known = passkeys(db, "select data from passkeys where id = ?", webauthn.credential_id(req.body)?)
   let done = site().finish_sign_in(c.session, req.body, known)
   db.exec("update passkeys set data = ? where id = ?", [json.encode(done.credential), done.credential.id])
   let person = db.one("select name from people where id = ?", [done.user_id])
@@ -104,7 +113,7 @@ private fn finish_sign_in(db: sqlite.Conn, req: http.Request) -> http.Response! 
 
 private fn route(db: sqlite.Conn, req: http.Request) -> http.Response {
   if req.method == "GET" {
-    return http.html(fs.read("page.html") catch "page.html is missing")
+    return http.html(page())
   }
   let result = if req.path == "/register/begin" {
     begin_register(db, req)
