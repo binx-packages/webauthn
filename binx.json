@@ -2,8 +2,8 @@
   "name": "webauthn",
   "license": "Apache-2.0",
   "dependencies": {
-    "cbor": "github.com/binx-packages/cbor@main",
-    "jsonvalue": "github.com/binx-packages/jsonvalue@main",
-    "x509": "github.com/binx-packages/x509@main"
+    "cbor": "github.com/binx-packages/cbor@0.1.0",
+    "jsonvalue": "github.com/binx-packages/jsonvalue@0.1.0",
+    "x509": "github.com/binx-packages/x509@0.1.0"
   }
 }

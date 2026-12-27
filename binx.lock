@@ -2,17 +2,17 @@
   "comment": "Written by binx: the exact version of every package. Commit it.",
   "packages": {
     "github.com/binx-packages/cbor": {
-      "version": "main",
-      "commit": "be12a46a4d70789d7437a37fddfa70d12d62ddff",
-      "sha256": "d68e465317c05053a37309c2ea328553ba130da673784acc80f788984d22e75e"
+      "version": "v0.1.0",
+      "commit": "dff54f075464c5bcf245bebce9c4f59b7a2b462e",
+      "sha256": "a3da084679f7e6144bde38fd39a9fecc054f7983f40a7189a8532aae73ff7431"
     },
     "github.com/binx-packages/jsonvalue": {
-      "version": "main",
+      "version": "v0.1.0",
       "commit": "faea7a9b4c3ba4c8e18ce19481e0294216ea0d31",
       "sha256": "b19b9571169137d6d3aaee1817cfb4bc69737077f66f08b11d31973700128f0d"
     },
     "github.com/binx-packages/x509": {
-      "version": "main",
+      "version": "v0.1.0",
       "commit": "7c71ef32e842a64dd2e9f51f4a370955cc1b3f18",
       "sha256": "699866ffb27635ffcc5d2f533f849c6cc17306cf9c41fb0dd6dca652375455d4"
     }
