@@ -73,14 +73,17 @@ A `Ceremony` has `json()` for the page, `session` to keep, and `options`, a [jso
 | `Credential` | |
 |---|---|
 | `id`, `user_id`, `public_key` | base64url text; `webauthn.from_text` gives the bytes, `webauthn.to_text` the text |
-| `algorithm`, `sign_count` | |
-| `transports`, `attachment` | How to reach it (`"usb"`, `"internal"`...) and where it is |
+| `algorithm`, `sign_count` | The algorithm is its number, as databases keep it: `webauthn.algorithm(c.algorithm)` gives `webauthn.ES256`... |
+| `transports` | How to reach it, in the browser's words. `c.reached_by(webauthn.Usb)` looks for one: `Usb`, `Nfc`, `Ble`, `SmartCard`, `Hybrid`, `Internal` |
+| `attachment` | Where it is: `webauthn.Platform`, `webauthn.CrossPlatform`, or `webauthn.Anywhere` when the browser didn't say |
 | `model` | The authenticator's model (its aaguid) |
 | `user_verified`, `backup_eligible`, `backed_up` | A PIN, fingerprint or face was checked; it can be copied to other devices; it is |
 | `discoverable` | The browser says it works without a user name |
-| `attestation`, `attestation_type`, `attestation_trusted` | The format; `"none"`, `"self"`, `"basic"`, `"attca"`, `"anonca"` or `"compound"`; whether one of your `attestation_roots` signed it. Without that, the model is only a claim |
+| `attestation` | The proof's format, one of the site's `attestation_formats` |
+| `attestation_type` | Who signed it: `webauthn.NoProof`, `SelfSigned` (the passkey itself), `Maker`, `TpmAuthority`, `AnonymousAuthority` (Apple's), or `Several` |
+| `attestation_trusted` | Whether one of your `attestation_roots` signed it. Without that, the model is only a claim |
 
-It holds nothing secret. `json.encode` and `json.decode` keep it, or give each field a column.
+It holds nothing secret. `json.encode` and `json.decode` keep it, or give each field a column: `c.attachment.text()` and `webauthn.Attachment.from(text)` go to a text and back, and so does every enum here.
 
 ## Signing in
 
@@ -93,7 +96,7 @@ It holds nothing secret. `json.encode` and `json.decode` keep it, or give each f
 | `credential` | Store it in place of the old one: the counter changed |
 | `user_id` | Who it is |
 | `user_verified` | A PIN, a fingerprint or a face was checked this time |
-| `cloned` | The counter didn't grow (only with `clones: "report"`) |
+| `cloned` | The counter didn't grow (only with `clones: webauthn.ReportClones`) |
 | `extensions`, `authenticator_extensions` | What extensions gave: from the browser, which isn't signed, and from the authenticator, which is |
 
 ## The site's settings
@@ -105,17 +108,18 @@ It holds nothing secret. `json.encode` and `json.decode` keep it, or give each f
 | `origins` | | The pages that may use the passkeys, exactly as browsers write them: `"https://shop.example"`, `"http://localhost:3000"`. They must be on `id`, and `https` except on localhost |
 | `related` | none | Pages on other domains, and apps (`"android:apk-key-hash:..."`). Serve `site.related_origins()` at `/.well-known/webauthn` |
 | `cross_origin`, `top_origins` | `false`, none | Accept pages shown inside another site's, and which sites |
-| `algorithms` | EdDSA, ES256, RS256 | Also `webauthn.ES384`, `ES512`, `RS384`, `RS512`, `PS256`, `PS384` and `PS512`; and `webauthn.ED25519`, `ESP256`, `ESP384` and `ESP512`, the newer numbers of EdDSA, ES256, ES384 and ES512 |
-| `user_verification` | `"preferred"` | `"required"` when a passkey alone signs in; `"discouraged"` |
-| `resident_key` | `"preferred"` | `"required"` for sign-ins without a name; `"discouraged"` |
-| `attachment`, `hints` | any | `"platform"` or `"cross-platform"`; `"security-key"`, `"client-device"`, `"hybrid"` |
+| `algorithms` | `[webauthn.EdDSA, webauthn.ES256, webauthn.RS256]` | Also `webauthn.ES384`, `ES512`, `RS384`, `RS512`, `PS256`, `PS384` and `PS512`; and `webauthn.Ed25519`, `ESP256`, `ESP384` and `ESP512`, the newer numbers of EdDSA, ES256, ES384 and ES512 |
+| `user_verification` | `webauthn.Preferred` | `webauthn.Required` when a passkey alone signs in; `webauthn.Discouraged` |
+| `resident_key` | `webauthn.Preferred` | `webauthn.Required` for sign-ins without a name; `webauthn.Discouraged` |
+| `attachment` | `webauthn.Anywhere` | `webauthn.Platform` (the device itself) or `webauthn.CrossPlatform` (a security key, a phone) |
+| `hints` | none | What the browser offers first: `webauthn.SecurityKey`, `webauthn.ClientDevice`, `webauthn.OtherDevice` (a phone) |
 | `timeout_ms` | `300000` | How long the person has, and how long the session is good for; `0`: forever |
-| `attestation` | `"none"` | `"direct"`, `"indirect"` or `"enterprise"` asks for proof of the model |
-| `attestation_formats`, `attestation_roots`, `require_attestation` | all, none, `false` | Formats accepted; the makers' authorities (from the [x509](https://github.com/binx-packages/x509) package); refuse what they didn't sign |
+| `attestation` | `webauthn.NoAttestation` | `webauthn.Direct`, `webauthn.Indirect` or `webauthn.Enterprise` asks for proof of the model |
+| `attestation_formats`, `attestation_roots`, `require_attestation` | all, none, `false` | Formats accepted, of `webauthn.NoStatement`, `Packed`, `FidoU2f`, `Tpm`, `AndroidKey`, `Apple` and `Compound`; the makers' authorities (from the [x509](https://github.com/binx-packages/x509) package); refuse what they didn't sign |
 | `android_software` | `false` | Accept Android keys kept by software alone |
 | `allowed_models`, `refused_models` | all, none | By aaguid |
 | `allow_synced` | `true` | Accept passkeys that can be copied to other devices |
-| `clones` | `"refuse"` | When the counter doesn't grow: `"refuse"`, or `"report"` in `SignIn.cloned` |
+| `clones` | `webauthn.RefuseClones` | When the counter doesn't grow: refuse the sign-in, or `webauthn.ReportClones`, in `SignIn.cloned` |
 | `app_id` | `""` | The app id of keys registered with the older U2F API |
 | `max_answer` | `262144` | The longest answer read, in bytes |
 | `now_ms` | now | The time, for tests |
@@ -124,18 +128,43 @@ It holds nothing secret. `json.encode` and `json.decode` keep it, or give each f
 
 ## Failures
 
-`Unauthorized`, or `Invalid` for the last two, with a field `"reason"`:
+The error is `Unauthorized`, or `Invalid` for the last two. `webauthn.reason(e)` says why, so a program can `match` on it; the text in the middle is its field `"reason"`, for logs:
 
-| Reason | |
-|---|---|
-| `session`, `expired` | The session is of the other ceremony, or too old |
-| `type`, `challenge`, `origin`, `cross_origin` | The page: another ceremony, another challenge (a replay), another page, inside another site |
-| `rp_id`, `flags`, `user_verification`, `signature`, `algorithm` | The authenticator: another site, no presence, no verification, not signed by this passkey |
-| `credential`, `user` | An unknown passkey, or one that wasn't asked for; someone else's |
-| `cloned` | The counter didn't grow: a copy of the passkey may exist |
-| `attestation`, `untrusted`, `model`, `synced` | The proof doesn't hold; not signed by your roots; a model or a kind you don't accept |
-| `malformed` | Not an answer at all |
-| `settings` | Your settings are wrong |
+```binx
+match site.finish_sign_in(session, answer, passkeys) {
+  ok(done) -> welcome(done.user_id)
+  err(e) -> match webauthn.reason(e) {
+    Expired -> again("That took too long. Try once more.")
+    Cloned -> warn_the_owner()
+    _ -> again("That didn't work.")
+  }
+}
+```
+
+| Reason | Text | |
+|---|---|---|
+| `WrongSession` | `session` | The session is of the other ceremony |
+| `Expired` | `expired` | The session is too old |
+| `WrongType` | `type` | The page answered another ceremony |
+| `WrongChallenge` | `challenge` | An answer to another challenge: a replay |
+| `WrongOrigin` | `origin` | Another page |
+| `InsideAnother` | `cross_origin` | A page inside another site's |
+| `WrongSite` | `rp_id` | The authenticator answered for another site |
+| `WrongFlags` | `flags` | No one touched it, or its flags don't fit together |
+| `NotVerified` | `user_verification` | No PIN, fingerprint or face |
+| `BadSignature` | `signature` | Not signed by this passkey |
+| `UnusableAlgorithm` | `algorithm` | A kind of key that wasn't asked for, or can't be checked |
+| `UnknownPasskey` | `credential` | An unknown passkey, or one that wasn't asked for |
+| `WrongUser` | `user` | Someone else's passkey |
+| `Cloned` | `cloned` | The counter didn't grow: a copy of the passkey may exist |
+| `BadAttestation` | `attestation` | The proof of the model doesn't hold |
+| `Untrusted` | `untrusted` | The proof isn't signed by your roots |
+| `ModelRefused` | `model` | A model you don't accept |
+| `SyncedRefused` | `synced` | A passkey that can be copied, and you don't accept those |
+| `Malformed` | `malformed` | Not an answer at all |
+| `BadSetting` | `settings` | Your settings are wrong |
+
+`OtherReason` is for an error that isn't this package's.
 
 ## Tested against
 

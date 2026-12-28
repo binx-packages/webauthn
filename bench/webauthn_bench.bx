@@ -41,7 +41,7 @@ private fn example(name: String) -> List[String] {
 private fn register_100(name: String) -> Int {
   let p = example(name)
   let s = site()
-  let session = webauthn.Session(purpose: "register", challenge: text(p[1]), user_id: "MDEy", algorithms: s.algorithms)
+  let session = webauthn.Session(purpose: webauthn.Registering, challenge: text(p[1]), user_id: "MDEy", algorithms: s.algorithms)
   let id = text(p[8])
   let answer = "\{\"id\":\"{id}\",\"rawId\":\"{id}\",\"type\":\"public-key\",\"response\":\{\"clientDataJSON\":\"{text(p[2])}\",\"attestationObject\":\"{text(p[3])}\"\}\}"
   var good = 0
@@ -62,15 +62,15 @@ fn bench_register_packed_100() -> Int {
   register_100("packed-es256")
 }
 
-private fn sign_in_100(name: String, algorithm: Int) -> Int {
+private fn sign_in_100(name: String, algorithm: webauthn.Algorithm) -> Int {
   let p = example(name)
   let s = site()
   let id = text(p[8])
   let object = cbor.decode(unhex(p[3])) catch cbor.Null
   let auth = (object.get("authData") ?? cbor.Null).as_bytes() ?? "".to_bytes()
   let key = auth.slice(55 + id_size(auth), auth.len())
-  let c = webauthn.Credential(id: id, user_id: "MDEy", public_key: webauthn.to_text(key), algorithm: algorithm, backup_eligible: auth.byte(32) & webauthn.BE != 0)
-  let session = webauthn.Session(purpose: "sign-in", challenge: text(p[4]), user_id: "MDEy", allowed: [id])
+  let c = webauthn.Credential(id: id, user_id: "MDEy", public_key: webauthn.to_text(key), algorithm: algorithm.number(), backup_eligible: auth.byte(32) & webauthn.BE != 0)
+  let session = webauthn.Session(purpose: webauthn.SigningIn, challenge: text(p[4]), user_id: "MDEy", allowed: [id])
   let answer = "\{\"id\":\"{id}\",\"rawId\":\"{id}\",\"type\":\"public-key\",\"response\":\{\"clientDataJSON\":\"{text(p[5])}\",\"authenticatorData\":\"{text(p[6])}\",\"signature\":\"{text(p[7])}\"\}\}"
   var good = 0
   for _ in 0..100 {
@@ -95,7 +95,7 @@ fn bench_sign_in_rs256_100() -> Int {
 }
 
 fn bench_sign_in_ed25519_100() -> Int {
-  sign_in_100("packed-eddsa", webauthn.EDDSA)
+  sign_in_100("packed-eddsa", webauthn.EdDSA)
 }
 
 fn bench_begin_sign_in_1000() -> Int {

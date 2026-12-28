@@ -28,8 +28,8 @@ private fn site(root: x509.Certificate) -> webauthn.Site {
     origins: ["https://example.org"],
     cross_origin: true,
     top_origins: ["https://example.com"],
-    algorithms: [-8, -7, -257, -35, -36],
-    attestation: "direct",
+    algorithms: [webauthn.EdDSA, webauthn.ES256, webauthn.RS256, webauthn.ES384, webauthn.ES512],
+    attestation: webauthn.Direct,
     attestation_roots: [root],
     now_ms: 1_800_000_000_000
   )
@@ -73,7 +73,7 @@ fn test_every_example() -> ! {
     let s = site(root)
 
     let user = webauthn.to_text("0123456789".to_bytes())
-    let session = webauthn.Session(purpose: "register", challenge: text(p[1]), user_id: user, algorithms: s.algorithms)
+    let session = webauthn.Session(purpose: webauthn.Registering, challenge: text(p[1]), user_id: user, algorithms: s.algorithms)
     let id = text(p[8])
     let answer = "\{\"id\":\"{id}\",\"rawId\":\"{id}\",\"type\":\"public-key\",\"response\":\{\"clientDataJSON\":\"{text(p[2])}\",\"attestationObject\":\"{text(p[3])}\"\}\}"
     count += 1
@@ -81,9 +81,9 @@ fn test_every_example() -> ! {
       assert_eq("{name}: {e.fields["reason"] ?? ""} {e.message}", "{name}: {expected(name)} {e.message}")
       continue
     }
-    assert_eq("{name}: {c.attestation_type} {c.attestation_trusted}", "{name}: {expected(name)}")
+    assert_eq("{name}: {c.attestation_type.text()} {c.attestation_trusted}", "{name}: {expected(name)}")
 
-    let again = webauthn.Session(purpose: "sign-in", challenge: text(p[4]), user_id: user, allowed: [c.id])
+    let again = webauthn.Session(purpose: webauthn.SigningIn, challenge: text(p[4]), user_id: user, allowed: [c.id])
     let signed = "\{\"id\":\"{id}\",\"type\":\"public-key\",\"response\":\{\"clientDataJSON\":\"{text(p[5])}\",\"authenticatorData\":\"{text(p[6])}\",\"signature\":\"{text(p[7])}\"\}\}"
     let done = s.finish_sign_in(again, signed, [c])
     assert_eq(done.credential.id, c.id)
@@ -109,7 +109,7 @@ fn test_changed_attestations() -> ! {
     }
     var s = site(root)
     s.require_attestation = true
-    let session = webauthn.Session(purpose: "register", challenge: text(p[1]), algorithms: s.algorithms)
+    let session = webauthn.Session(purpose: webauthn.Registering, challenge: text(p[1]), algorithms: s.algorithms)
     let object = unhex(p[3])
     for k in 0..object.len() / 7 {
       let i = k * 7

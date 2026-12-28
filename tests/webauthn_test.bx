@@ -165,11 +165,13 @@ fn test_registers_and_signs_in() -> ! {
   let c = s.finish_registration(begin.session, created(d, begin.session))
   assert_eq(c.id, webauthn.to_text(d.id))
   assert_eq(c.user_id, webauthn.to_text(USER.to_bytes()))
-  assert_eq(c.algorithm, webauthn.ES256)
+  assert_eq(c.algorithm, webauthn.ES256.number())
+  assert_eq(webauthn.algorithm(c.algorithm), webauthn.ES256)
   assert_eq(c.transports.join(" "), "internal hybrid")
-  assert_eq("{c.attachment} {c.discoverable} {c.user_verified}", "platform true true")
+  assert(c.reached_by(webauthn.Internal) and c.reached_by(webauthn.Hybrid) and not c.reached_by(webauthn.Usb))
+  assert_eq("{c.attachment.text()} {c.discoverable} {c.user_verified}", "platform true true")
   assert_eq(c.model, "30313233-3435-3637-3839-616263646566")
-  assert_eq("{c.attestation} {c.attestation_type} {c.attestation_trusted}", "none none false")
+  assert_eq("{c.attestation.text()} {c.attestation_type.text()} {c.attestation_trusted}", "none none false")
 
   // Through a database, as JSON.
   let stored: webauthn.Credential? = json.decode(json.encode(c))
@@ -182,6 +184,71 @@ fn test_registers_and_signs_in() -> ! {
   let done = s.finish_sign_in(kept ?? webauthn.Session(), text, [again])
   assert_eq("{done.credential.sign_count} {done.user_verified} {done.cloned}", "2 true false")
   assert_eq(done.user_id, c.user_id)
+}
+
+// The numbers are COSE's, and databases keep them.
+fn test_algorithms_and_their_numbers() {
+  for a in webauthn.Algorithm.all() {
+    assert_eq(webauthn.algorithm(a.number()), a)
+  }
+  assert_eq([webauthn.ES256.number(), webauthn.EdDSA.number(), webauthn.RS256.number()], [-7, -8, -257])
+  assert_eq(webauthn.algorithm(-53), none)
+}
+
+// What version 0.1.0 stored for a passkey is still read.
+fn test_passkeys_stored_before() -> ! {
+  let old = "\{\"id\":\"AQID\",\"user_id\":\"bWFyaWU\",\"public_key\":\"pQ\",\"algorithm\":-7,\"sign_count\":4,\"transports\":[\"internal\",\"teleport\"],\"attachment\":\"\",\"model\":\"m\",\"user_verified\":true,\"backup_eligible\":true,\"backed_up\":false,\"discoverable\":true,\"attestation\":\"fido-u2f\",\"attestation_type\":\"anonca\",\"attestation_trusted\":true\}"
+  let read: webauthn.Credential? = json.decode(old)
+  let c = read ?? webauthn.Credential(id: "", user_id: "", public_key: "")
+  assert_eq(json.encode(c), old)
+  assert_eq(c.attachment, webauthn.Anywhere)
+  assert_eq(c.attestation, webauthn.FidoU2f)
+  assert_eq(c.attestation_type, webauthn.AnonymousAuthority)
+  assert(c.reached_by(webauthn.Internal) and not c.reached_by(webauthn.Nfc))
+
+  // A way to reach it that this package doesn't know goes back to the browser.
+  let options = site().sign_in([c]).options
+  assert_eq((options.pointer("/allowCredentials/0/transports/1") ?? jsonvalue.Null).as_string() ?? "", "teleport")
+}
+
+// The words the browser reads, as the specification writes them.
+fn test_the_words_of_the_specification() -> ! {
+  var s = site()
+  s.user_verification = webauthn.Discouraged
+  s.resident_key = webauthn.Required
+  s.attachment = webauthn.CrossPlatform
+  s.attestation = webauthn.Enterprise
+  s.hints = webauthn.Hint.all()
+  let o = s.register(marie(), []).options
+  let wanted = "\{\"residentKey\":\"required\",\"requireResidentKey\":true,\"userVerification\":\"discouraged\",\"authenticatorAttachment\":\"cross-platform\"\}"
+  assert_eq((o.get("authenticatorSelection") ?? jsonvalue.Null).encode(), wanted)
+  assert_eq((o.get("attestation") ?? jsonvalue.Null).encode(), "\"enterprise\"")
+  assert_eq((o.get("hints") ?? jsonvalue.Null).encode(), "[\"security-key\",\"client-device\",\"hybrid\"]")
+
+  assert_eq([webauthn.NoAttestation.text(), webauthn.Indirect.text(), webauthn.Direct.text()], ["none", "indirect", "direct"])
+  var ways: List[String] = []
+  for t in webauthn.Transport.all() {
+    ways.push(t.text())
+  }
+  assert_eq(ways, ["usb", "nfc", "ble", "smart-card", "hybrid", "internal"])
+}
+
+fn test_reasons() -> ! {
+  let s = site()
+  let begin = s.register(marie(), [])
+  match s.finish_registration(begin.session, "nothing") {
+    ok(_) -> assert(false, "accepted")
+    err(e) -> assert_eq(webauthn.reason(e), webauthn.Malformed)
+  }
+  match s.finish_sign_in(begin.session, "", []) {
+    ok(_) -> assert(false, "accepted")
+    err(e) -> assert_eq(webauthn.reason(e), webauthn.WrongSession)
+  }
+  let other: Int! = NotFound("no such account")
+  match other {
+    ok(_) -> assert(false, "found")
+    err(e) -> assert_eq(webauthn.reason(e), webauthn.OtherReason)
+  }
 }
 
 fn test_without_a_user_name() -> ! {
@@ -210,19 +277,19 @@ fn test_without_a_user_name() -> ! {
 }
 
 // A signature by an algorithm: the key's usual one, or RSA's others.
-private fn sign_as(key: x509.PrivateKey, algorithm: Int, data: Bytes) -> Bytes! {
+private fn sign_as(key: x509.PrivateKey, algorithm: webauthn.Algorithm, data: Bytes) -> Bytes! {
   match algorithm {
-    -258 -> crypto.rsa_sign_with(key.pem(), data, crypto.Sha384)
-    -259 -> crypto.rsa_sign_with(key.pem(), data, crypto.Sha512)
-    -37 -> crypto.rsa_pss_sign(key.pem(), data, crypto.Sha256)
-    -38 -> crypto.rsa_pss_sign(key.pem(), data, crypto.Sha384)
-    -39 -> crypto.rsa_pss_sign(key.pem(), data, crypto.Sha512)
+    RS384 -> crypto.rsa_sign_with(key.pem(), data, crypto.Sha384)
+    RS512 -> crypto.rsa_sign_with(key.pem(), data, crypto.Sha512)
+    PS256 -> crypto.rsa_pss_sign(key.pem(), data, crypto.Sha256)
+    PS384 -> crypto.rsa_pss_sign(key.pem(), data, crypto.Sha384)
+    PS512 -> crypto.rsa_pss_sign(key.pem(), data, crypto.Sha512)
     _ -> key.sign(data)
   }
 }
 
-private fn key_for(algorithm: Int) -> x509.PrivateKey! {
-  if algorithm == webauthn.EDDSA or algorithm == webauthn.ED25519 {
+private fn key_for(algorithm: webauthn.Algorithm) -> x509.PrivateKey! {
+  if algorithm == webauthn.EdDSA or algorithm == webauthn.Ed25519 {
     return x509.generate_ed25519()
   }
   if algorithm == webauthn.ES256 or algorithm == webauthn.ESP256 {
@@ -239,12 +306,12 @@ private fn key_for(algorithm: Int) -> x509.PrivateKey! {
 
 fn test_every_algorithm() -> ! {
   let rsa = [webauthn.RS256, webauthn.RS384, webauthn.RS512, webauthn.PS256, webauthn.PS384, webauthn.PS512]
-  for algorithm in [webauthn.EDDSA, webauthn.ED25519, webauthn.ES256, webauthn.ESP256, webauthn.ES384, webauthn.ESP384, webauthn.ES512, webauthn.ESP512, -257, -258, -259, -37, -38, -39] {
+  for algorithm in [webauthn.EdDSA, webauthn.Ed25519, webauthn.ES256, webauthn.ESP256, webauthn.ES384, webauthn.ESP384, webauthn.ES512, webauthn.ESP512, webauthn.RS256, webauthn.RS384, webauthn.RS512, webauthn.PS256, webauthn.PS384, webauthn.PS512] {
     let key = key_for(algorithm)
     var s = site()
     s.algorithms = [algorithm]
     s.check()?
-    var d = Device(key: key, cose: cose_key(key.public_key()?, algorithm)?)
+    var d = Device(key: key, cose: cose_key(key.public_key()?, algorithm.number())?)
     let begin = s.register(marie(), [])
     let c = s.finish_registration(begin.session, created(d, begin.session))
     d.count = 5
@@ -254,12 +321,12 @@ fn test_every_algorithm() -> ! {
     let client = client_data(d, "webauthn.get", session).to_bytes()
     let auth = crypto.sha256(d.rp.to_bytes()) + bytes([d.flags]) + four(d.count)
     let data = auth + crypto.sha256(client)
-    assert_eq("{algorithm} {sign_in_of(s, session, signed_with(d, client, auth, sign_as(key, algorithm, data)?), [c])}", "{algorithm} ok")
-    if algorithm < -200 or algorithm < -36 and algorithm > -40 {
+    assert_eq("{algorithm.text()} {sign_in_of(s, session, signed_with(d, client, auth, sign_as(key, algorithm, data)?), [c])}", "{algorithm.text()} ok")
+    if rsa.contains(algorithm) {
       for other in rsa {
         if other != algorithm {
           let text = signed_with(d, client, auth, sign_as(key, other, data)?)
-          assert_eq("{algorithm} {other} {sign_in_of(s, session, text, [c])}", "{algorithm} {other} signature")
+          assert_eq("{algorithm.text()} {other.text()} {sign_in_of(s, session, text, [c])}", "{algorithm.text()} {other.text()} signature")
         }
       }
     }
@@ -268,8 +335,8 @@ fn test_every_algorithm() -> ! {
 
 fn test_what_the_page_gets() -> ! {
   var s = site()
-  s.attachment = "platform"
-  s.hints = ["client-device"]
+  s.attachment = webauthn.Platform
+  s.hints = [webauthn.ClientDevice]
   s.app_id = "https://shop.example/u2f.json"
   let c = registered(device()?)
   let begin = s.register(marie(), [c])
@@ -335,12 +402,6 @@ fn test_settings_are_checked() {
   s = good
   s.algorithms = []
   cases["no algorithm"] = s
-  s = good
-  s.algorithms = [-53]
-  cases["the algorithm -53"] = s
-  s = good
-  s.user_verification = "always"
-  cases["user_verification is \"always\""] = s
   s = good
   s.require_attestation = true
   cases["require_attestation needs"] = s
@@ -466,7 +527,7 @@ fn test_answers_of_the_other_ceremony() -> ! {
   assert_eq(sign_in_of(s, begin.session, signed(d, begin.session)?, [c]), "session")
   let start = s.sign_in([c])
   assert_eq(registration_of(s, start.session, created(d, start.session)), "session")
-  assert_eq(registration_of(s, webauthn.Session(purpose: "register"), created(d, start.session)), "session")
+  assert_eq(registration_of(s, webauthn.Session(purpose: webauthn.Registering), created(d, start.session)), "session")
   assert_eq(registration_of(s, webauthn.Session(), created(d, start.session)), "session")
 }
 
@@ -598,7 +659,7 @@ fn test_presence_and_verification() -> ! {
 
   d.flags = 0x01
   assert_eq(sign_in(s, d, c)?, "ok")
-  s.user_verification = "required"
+  s.user_verification = webauthn.Required
   assert_eq(sign_in(s, d, c)?, "user_verification")
   assert_eq(registration(s, d), "user_verification")
 }
@@ -636,7 +697,7 @@ fn test_counters() -> ! {
     d.count = count
     assert_eq(sign_in(s, d, c)?, "cloned")
   }
-  s.clones = "report"
+  s.clones = webauthn.ReportClones
   d.count = 6
   let start = s.sign_in([c])
   let done = s.finish_sign_in(start.session, signed(d, start.session)?, [c])
@@ -681,7 +742,7 @@ fn test_older_u2f_keys() -> ! {
 fn test_wrong_algorithms() -> ! {
   // A key that wasn't asked for.
   var s = site()
-  s.algorithms = [webauthn.EDDSA]
+  s.algorithms = [webauthn.EdDSA]
   assert_eq(registration(s, device()?), "algorithm")
 
   let p = x509.generate_p256()

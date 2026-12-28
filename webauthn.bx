@@ -23,23 +23,72 @@ import jsonvalue
 import time
 import x509
 
-// COSE's numbers for the algorithms this package checks.
-let ES256 = -7
-let EDDSA = -8
-let RS256 = -257
-let ES384 = -35
-let ES512 = -36
-let RS384 = -258
-let RS512 = -259
-let PS256 = -37
-let PS384 = -38
-let PS512 = -39
+/*
+  The kinds of keys this package checks. Browsers and authenticators write
+  them as numbers (COSE's): `number()` gives it, `algorithm(number)` reads it.
+*/
+enum Algorithm {
+  ES256
+  ES384
+  ES512
 
-// Four of them again, named with their curve (RFC 9864).
-let ESP256 = -9
-let ESP384 = -51
-let ESP512 = -52
-let ED25519 = -19
+  // With Ed25519: Ed448 can't be checked here.
+  EdDSA
+  RS256
+  RS384
+  RS512
+  PS256
+  PS384
+  PS512
+
+  // ES256, ES384, ES512 and EdDSA again, under the newer numbers that name
+  // their curve (RFC 9864).
+  ESP256
+  ESP384
+  ESP512
+  Ed25519
+
+  fn number(self) -> Int {
+    match self {
+      ES256 -> -7
+      ES384 -> -35
+      ES512 -> -36
+      EdDSA -> -8
+      RS256 -> -257
+      RS384 -> -258
+      RS512 -> -259
+      PS256 -> -37
+      PS384 -> -38
+      PS512 -> -39
+      ESP256 -> -9
+      ESP384 -> -51
+      ESP512 -> -52
+      Ed25519 -> -19
+    }
+  }
+}
+
+// The algorithm with this number, a stored `Credential.algorithm` say; none
+// for one this package can't check.
+fn algorithm(number: Int) -> Algorithm? {
+  match number {
+    -7 -> ES256
+    -35 -> ES384
+    -36 -> ES512
+    -8 -> EdDSA
+    -257 -> RS256
+    -258 -> RS384
+    -259 -> RS512
+    -37 -> PS256
+    -38 -> PS384
+    -39 -> PS512
+    -9 -> ESP256
+    -51 -> ESP384
+    -52 -> ESP512
+    -19 -> Ed25519
+    _ -> none
+  }
+}
 
 // The bits of the authenticator's flags.
 let UP = 1
@@ -58,38 +107,25 @@ type Way {
   pss: Bool
 }
 
-private fn way_of(algorithm: Int) -> Way? {
+private fn way_of(algorithm: Algorithm) -> Way {
   match algorithm {
-    -7 -> Way("p256", crypto.Sha256, false)
-    -9 -> Way("p256", crypto.Sha256, false)
-    -35 -> Way("p384", crypto.Sha384, false)
-    -51 -> Way("p384", crypto.Sha384, false)
-    -36 -> Way("p521", crypto.Sha512, false)
-    -52 -> Way("p521", crypto.Sha512, false)
-    -8 -> Way("ed25519", crypto.Sha256, false)
-    -19 -> Way("ed25519", crypto.Sha256, false)
-    -257 -> Way("rsa", crypto.Sha256, false)
-    -258 -> Way("rsa", crypto.Sha384, false)
-    -259 -> Way("rsa", crypto.Sha512, false)
-    -37 -> Way("rsa", crypto.Sha256, true)
-    -38 -> Way("rsa", crypto.Sha384, true)
-    -39 -> Way("rsa", crypto.Sha512, true)
-    _ -> none
-  }
-}
-
-// "rsa", "p256"..., or "" for an algorithm this package can't check.
-private fn kind_of(algorithm: Int) -> String {
-  match way_of(algorithm) {
-    some(w) -> w.kind
-    none -> ""
+    ES256, ESP256 -> Way("p256", crypto.Sha256, false)
+    ES384, ESP384 -> Way("p384", crypto.Sha384, false)
+    ES512, ESP512 -> Way("p521", crypto.Sha512, false)
+    EdDSA, Ed25519 -> Way("ed25519", crypto.Sha256, false)
+    RS256 -> Way("rsa", crypto.Sha256, false)
+    RS384 -> Way("rsa", crypto.Sha384, false)
+    RS512 -> Way("rsa", crypto.Sha512, false)
+    PS256 -> Way("rsa", crypto.Sha256, true)
+    PS384 -> Way("rsa", crypto.Sha384, true)
+    PS512 -> Way("rsa", crypto.Sha512, true)
   }
 }
 
 // Whether `signature` signs `data` by this algorithm, exactly; false for a
 // key of another kind.
-private fn signs(key: x509.PublicKey, algorithm: Int, data: Bytes, signature: Bytes) -> Bool {
-  let way = way_of(algorithm) ?? Way("", crypto.Sha256, false)
+private fn signs(key: x509.PublicKey, algorithm: Algorithm, data: Bytes, signature: Bytes) -> Bool {
+  let way = way_of(algorithm)
   if way.pss {
     return key.verify_pss(data, signature, way.hash)
   }
@@ -99,20 +135,69 @@ private fn signs(key: x509.PublicKey, algorithm: Int, data: Bytes, signature: By
 // ================================================================ failures
 
 /*
-  Every refusal is Unauthorized (Invalid for "malformed" and "settings"),
-  with the reason, for programs, in its field "reason". Tell the person only
-  that it didn't work.
+  Why an answer was refused, for programs: `webauthn.reason(e)`. The error is
+  Unauthorized (Invalid for Malformed and BadSetting), with the reason's text
+  in its field "reason". Tell the person only that it didn't work.
 */
-private fn refuse(reason: String, what: String) -> ! {
-  return Unauthorized("webauthn: {what}", {"reason": reason})
+enum Reason {
+  // The session is of the other ceremony, or has no good challenge.
+  WrongSession = "session"
+  Expired = "expired"
+
+  // The page: another ceremony, another challenge (a replay), another page,
+  // or inside another site's.
+  WrongType = "type"
+  WrongChallenge = "challenge"
+  WrongOrigin = "origin"
+  InsideAnother = "cross_origin"
+
+  // The authenticator: for another site, no one touched it or its flags
+  // don't fit together, no PIN, fingerprint or face.
+  WrongSite = "rp_id"
+  WrongFlags = "flags"
+  NotVerified = "user_verification"
+  BadSignature = "signature"
+  UnusableAlgorithm = "algorithm"
+
+  // A passkey that isn't known or wasn't asked for; someone else's.
+  UnknownPasskey = "credential"
+  WrongUser = "user"
+
+  // The counter didn't grow: a copy of the passkey may exist.
+  Cloned = "cloned"
+
+  // The proof of the model doesn't hold; isn't signed by your roots.
+  BadAttestation = "attestation"
+  Untrusted = "untrusted"
+
+  // A model, or a passkey that can be copied, that you don't accept.
+  ModelRefused = "model"
+  SyncedRefused = "synced"
+
+  // Not an answer at all.
+  Malformed = "malformed"
+
+  // The site's settings are wrong.
+  BadSetting = "settings"
+
+  // Another package's failure.
+  OtherReason = "other"
+}
+
+fn reason(e: Error) -> Reason {
+  Reason.from(e.fields["reason"] ?? "") ?? OtherReason
+}
+
+private fn refuse(reason: Reason, what: String) -> ! {
+  return Unauthorized("webauthn: {what}", {"reason": reason.text()})
 }
 
 private fn bad(what: String) -> ! {
-  return Invalid("webauthn: {what}", {"reason": "malformed"})
+  return Invalid("webauthn: {what}", {"reason": Malformed.text()})
 }
 
 private fn wrong(what: String) -> ! {
-  return Invalid("webauthn: {what}", {"reason": "settings"})
+  return Invalid("webauthn: {what}", {"reason": BadSetting.text()})
 }
 
 // ================================================================ small helpers
@@ -149,15 +234,6 @@ private fn has(list: List[String], s: String) -> Bool {
   false
 }
 
-private fn has_int(list: List[Int], n: Int) -> Bool {
-  for x in list {
-    if x == n {
-      return true
-    }
-  }
-  false
-}
-
 // An authenticator's model, as people write it: 8-4-4-4-12 hex digits.
 private fn uuid_text(b: Bytes) -> String {
   let h = b.hex()
@@ -179,6 +255,89 @@ private fn without_zeros(b: Bytes) -> Bytes {
     at += 1
   }
   b.slice(at, b.len())
+}
+
+// ================================================================ what a site chooses
+
+// How much the site wants something.
+enum Need {
+  Required = "required"
+  Preferred = "preferred"
+  Discouraged = "discouraged"
+}
+
+// Where a passkey is kept.
+enum Attachment {
+  // Both; for a passkey, the browser didn't say.
+  Anywhere = ""
+
+  // The device itself.
+  Platform = "platform"
+
+  // A security key, or a phone.
+  CrossPlatform = "cross-platform"
+}
+
+// What the browser's window offers first.
+enum Hint {
+  SecurityKey = "security-key"
+
+  // The device the person is using.
+  ClientDevice = "client-device"
+
+  // A phone, by its camera.
+  OtherDevice = "hybrid"
+}
+
+// Whether to ask for proof of the authenticator's model.
+enum Conveyance {
+  NoAttestation = "none"
+
+  // The browser may hide which authenticator it is.
+  Indirect = "indirect"
+  Direct = "direct"
+
+  // With the authenticator's own number, for a company's devices.
+  Enterprise = "enterprise"
+}
+
+// The forms such a proof has.
+enum Format {
+  NoStatement = "none"
+  Packed = "packed"
+  FidoU2f = "fido-u2f"
+  Tpm = "tpm"
+  AndroidKey = "android-key"
+  Apple = "apple"
+  Compound = "compound"
+}
+
+// Who signed the proof.
+enum ProofKind {
+  NoProof = "none"
+
+  // The passkey itself, which says nothing about the model.
+  SelfSigned = "self"
+
+  // The maker.
+  Maker = "basic"
+
+  // An authority, for a TPM.
+  TpmAuthority = "attca"
+
+  // An authority, that hides which device it is: Apple's.
+  AnonymousAuthority = "anonca"
+
+  // Several proofs together.
+  Several = "compound"
+}
+
+// What to do when a signature counter doesn't grow.
+enum Clones {
+  RefuseClones = "refuse"
+
+  // Accept the sign-in, and say it in `SignIn.cloned`.
+  ReportClones = "report"
 }
 
 // ================================================================ the site
@@ -211,35 +370,31 @@ type Site {
   top_origins: List[String] = []
 
   // Kinds of keys accepted, the most wanted first.
-  algorithms: List[Int] = [EDDSA, ES256, RS256]
+  algorithms: List[Algorithm] = [EdDSA, ES256, RS256]
 
-  // "required" (a PIN, a fingerprint or a face every time: a passkey is then
-  // enough to sign in), "preferred" or "discouraged".
-  user_verification: String = "preferred"
+  // A PIN, a fingerprint or a face. Required: every time, and a passkey is
+  // then enough to sign in.
+  user_verification: Need = Preferred
 
   // Whether the device should remember the account, to sign in without a
-  // user name: "required", "preferred" or "discouraged".
-  resident_key: String = "preferred"
+  // user name.
+  resident_key: Need = Preferred
 
-  // "platform" (this device), "cross-platform" (a security key, a phone) or
-  // "" for both.
-  attachment: String = ""
-
-  // Hints for the browser's window: "security-key", "client-device",
-  // "hybrid".
-  hints: List[String] = []
+  // Where the passkey may be kept, and what the browser's window offers.
+  attachment: Attachment = Anywhere
+  hints: List[Hint] = []
 
   // How long the person has, and the session is good for; 0: forever.
   timeout_ms: Int = 300000
 
   /*
-    Proof of the authenticator's model: "none", "indirect", "direct" or
-    "enterprise". `attestation_formats` are those accepted.
+    Proof of the authenticator's model. `attestation_formats` are those
+    accepted.
     `attestation_roots`: the makers' authorities you trust;
     `require_attestation` refuses what they didn't sign.
   */
-  attestation: String = "none"
-  attestation_formats: List[String] = ["none", "packed", "fido-u2f", "tpm", "android-key", "apple", "compound"]
+  attestation: Conveyance = NoAttestation
+  attestation_formats: List[Format] = [NoStatement, Packed, FidoU2f, Tpm, AndroidKey, Apple, Compound]
   attestation_roots: List[x509.Certificate] = []
   require_attestation: Bool = false
 
@@ -253,9 +408,8 @@ type Site {
   // Accept passkeys that a device copies to others (iCloud, Google).
   allow_synced: Bool = true
 
-  // When a signature counter doesn't grow, two copies of a key may exist:
-  // "refuse" the sign-in, or only "report" it in SignIn.cloned.
-  clones: String = "refuse"
+  // When a signature counter doesn't grow, two copies of a key may exist.
+  clones: Clones = RefuseClones
 
   // Keys registered with the older U2F API for this app id keep working.
   app_id: String = ""
@@ -298,19 +452,8 @@ type Site {
     if self.algorithms.len() == 0 {
       wrong("no algorithm is accepted")?
     }
-    for a in self.algorithms {
-      if kind_of(a) == "" {
-        wrong("the algorithm {a} isn't one this package checks")?
-      }
-    }
-
-    one_of("user_verification", self.user_verification, ["required", "preferred", "discouraged"])?
-    one_of("resident_key", self.resident_key, ["required", "preferred", "discouraged"])?
-    one_of("attachment", self.attachment, ["", "platform", "cross-platform"])?
-    one_of("attestation", self.attestation, ["none", "indirect", "direct", "enterprise"])?
-    one_of("clones", self.clones, ["refuse", "report"])?
-    if self.require_attestation and (self.attestation_roots.len() == 0 or self.attestation == "none") {
-      wrong("require_attestation needs attestation_roots, and an attestation other than \"none\"")?
+    if self.require_attestation and (self.attestation_roots.len() == 0 or self.attestation == NoAttestation) {
+      wrong("require_attestation needs attestation_roots, and an attestation other than NoAttestation")?
     }
   }
 
@@ -341,14 +484,14 @@ type Site {
       wrong("a user needs a name")?
     }
 
-    let session = self.begin("register", to_text(user.id), [])
+    let session = self.begin(Registering, to_text(user.id), [])
     var kinds: List[jsonvalue.Value] = []
     for a in self.algorithms {
-      kinds.push(jsonvalue.object().string("type", "public-key").int("alg", a).done())
+      kinds.push(jsonvalue.object().string("type", "public-key").int("alg", a.number()).done())
     }
-    var selection = jsonvalue.object().string("residentKey", self.resident_key).bool("requireResidentKey", self.resident_key == "required").string("userVerification", self.user_verification)
-    if self.attachment != "" {
-      selection = selection.string("authenticatorAttachment", self.attachment)
+    var selection = jsonvalue.object().string("residentKey", self.resident_key.text()).bool("requireResidentKey", self.resident_key == Required).string("userVerification", self.user_verification.text())
+    if self.attachment != Anywhere {
+      selection = selection.string("authenticatorAttachment", self.attachment.text())
     }
     var extensions = jsonvalue.object().bool("credProps", true)
     if self.app_id != "" {
@@ -357,7 +500,7 @@ type Site {
 
     let shown = if user.display_name == "" { user.name } else { user.display_name }
     let person = jsonvalue.object().string("id", to_text(user.id)).string("name", user.name).string("displayName", shown).done()
-    let options = jsonvalue.object().value("rp", jsonvalue.object().string("id", self.id).string("name", self.name).done()).value("user", person).string("challenge", session.challenge).value("pubKeyCredParams", jsonvalue.array(kinds)).int("timeout", self.timeout_ms).value("excludeCredentials", descriptors(existing)).value("authenticatorSelection", selection.done()).value("hints", jsonvalue.strings(self.hints)).string("attestation", self.attestation).value("extensions", extensions.done()).done()
+    let options = jsonvalue.object().value("rp", jsonvalue.object().string("id", self.id).string("name", self.name).done()).value("user", person).string("challenge", session.challenge).value("pubKeyCredParams", jsonvalue.array(kinds)).int("timeout", self.timeout_ms).value("excludeCredentials", descriptors(existing)).value("authenticatorSelection", selection.done()).value("hints", hint_texts(self.hints)).string("attestation", self.attestation.text()).value("extensions", extensions.done()).done()
     Ceremony(tidy(options, self.timeout_ms), session)
   }
 
@@ -368,7 +511,7 @@ type Site {
   */
   fn finish_registration(self, session: Session, answer: String) -> Credential! {
     self.check()?
-    self.check_session(session, "register")?
+    self.check_session(session, Registering)?
     let a = self.read(answer)
     let data = text_bytes(a.response, "clientDataJSON")
     self.check_client(data, "webauthn.create", session)?
@@ -376,7 +519,7 @@ type Site {
     // Steps 12 and 13. Client data is hashed as the browser sent it.
     let hash = crypto.sha256(data)
     let object = read_cbor(text_bytes(a.response, "attestationObject")?, "the attestation object")
-    let format = as_text(object.get("fmt"), "the attestation's format")
+    let name = as_text(object.get("fmt"), "the attestation's format")
     let auth = read_auth_data(as_bytes(object.get("authData"), "the authenticator data")?)
     let statement = object.get("attStmt") ?? cbor.Null
 
@@ -386,21 +529,22 @@ type Site {
       bad("the authenticator data holds no new credential")?
     }
     if auth.credential_id != a.id {
-      refuse("credential", "the answer's id isn't the one its authenticator gives")?
+      refuse(UnknownPasskey, "the answer's id isn't the one its authenticator gives")?
     }
 
     // Step 20.
     let key = read_key(auth.public_key)
-    if not has_int(session.algorithms, key.algorithm) {
-      refuse("algorithm", "a key of the kind {key.algorithm}, which wasn't asked for")?
+    if not session.algorithms.contains(key.algorithm) {
+      refuse(UnusableAlgorithm, "a key of the kind {key.algorithm}, which wasn't asked for")?
     }
 
     // Steps 21 to 24.
     let model = uuid_text(auth.aaguid)
     self.check_model(auth, model)?
+    let format = self.accepted_format(name)
     let proof = self.check_attestation(format, statement, Signed(auth, key, hash))
     if self.require_attestation and not proof.trusted {
-      refuse("untrusted", "the authenticator's model isn't proven by an authority you trust: {proof.why}")?
+      refuse(Untrusted, "the authenticator's model isn't proven by an authority you trust: {proof.why}")?
     }
 
     let props = a.extensions.pointer("/credProps/rk") ?? jsonvalue.Null
@@ -408,7 +552,7 @@ type Site {
       id: to_text(a.id),
       user_id: session.user_id,
       public_key: to_text(auth.public_key),
-      algorithm: key.algorithm,
+      algorithm: key.algorithm.number(),
       sign_count: auth.sign_count,
       transports: a.transports,
       attachment: a.attachment,
@@ -444,12 +588,12 @@ type Site {
         wrong("the credentials belong to several people")?
       }
     }
-    let session = self.begin("sign-in", user, allowed)
+    let session = self.begin(SigningIn, user, allowed)
     var extensions = jsonvalue.object()
     if self.app_id != "" {
       extensions = extensions.string("appid", self.app_id)
     }
-    let options = jsonvalue.object().string("challenge", session.challenge).int("timeout", self.timeout_ms).string("rpId", self.id).value("allowCredentials", descriptors(credentials)).string("userVerification", self.user_verification).value("hints", jsonvalue.strings(self.hints)).value("extensions", extensions.done()).done()
+    let options = jsonvalue.object().string("challenge", session.challenge).int("timeout", self.timeout_ms).string("rpId", self.id).value("allowCredentials", descriptors(credentials)).string("userVerification", self.user_verification.text()).value("hints", hint_texts(self.hints)).value("extensions", extensions.done()).done()
     Ceremony(tidy(options, self.timeout_ms), session)
   }
 
@@ -461,13 +605,13 @@ type Site {
   */
   fn finish_sign_in(self, session: Session, answer: String, credentials: List[Credential]) -> SignIn! {
     self.check()?
-    self.check_session(session, "sign-in")?
+    self.check_session(session, SigningIn)?
     let a = self.read(answer)
     let id = to_text(a.id)
 
     // Steps 5 to 7: one that was asked for, that belongs to that person.
     if session.allowed.len() > 0 and not has(session.allowed, id) {
-      refuse("credential", "the passkey isn't one that was asked for")?
+      refuse(UnknownPasskey, "the passkey isn't one that was asked for")?
     }
     var c = Credential(id: "", user_id: "", public_key: "")
     for x in credentials {
@@ -476,18 +620,18 @@ type Site {
       }
     }
     if c.id == "" {
-      refuse("credential", "there's no passkey with this id")?
+      refuse(UnknownPasskey, "there's no passkey with this id")?
     }
     if session.user_id != "" and c.user_id != session.user_id {
-      refuse("user", "the passkey belongs to someone else")?
+      refuse(WrongUser, "the passkey belongs to someone else")?
     }
     let sent = a.response.get("userHandle") ?? jsonvalue.Null
     let handle = if sent.is_null() or (sent.as_string() ?? "-") == "" { "" } else { to_text(text_bytes(a.response, "userHandle")?) }
     if handle == "" and session.user_id == "" {
-      refuse("user", "a sign-in without a user name must say whose passkey it is")?
+      refuse(WrongUser, "a sign-in without a user name must say whose passkey it is")?
     }
     if handle != "" and handle != c.user_id {
-      refuse("user", "the passkey belongs to someone else")?
+      refuse(WrongUser, "the passkey belongs to someone else")?
     }
 
     // Steps 8 to 20.
@@ -498,22 +642,22 @@ type Site {
     let old = self.app_id != "" and ((a.extensions.get("appid") ?? jsonvalue.Null).as_bool() ?? false)
     self.check_auth(auth, if old { self.app_id } else { self.id }, true, session)?
     if c.backup_eligible != (auth.flags & BE != 0) {
-      refuse("flags", "a passkey can't become one that is copied, or stop being one")?
+      refuse(WrongFlags, "a passkey can't become one that is copied, or stop being one")?
     }
 
     // Step 21: over the authenticator data as it was sent.
     let key = read_key(from_text(c.public_key)?)
-    if key.algorithm != c.algorithm {
-      refuse("algorithm", "the stored algorithm isn't the stored key's")?
+    if key.algorithm.number() != c.algorithm {
+      refuse(UnusableAlgorithm, "the stored algorithm isn't the stored key's")?
     }
     if not signs(key.public, key.algorithm, raw + crypto.sha256(data), text_bytes(a.response, "signature")?) {
-      refuse("signature", "the signature isn't valid")?
+      refuse(BadSignature, "the signature isn't valid")?
     }
 
     // Step 22.
     let cloned = (auth.sign_count != 0 or c.sign_count != 0) and auth.sign_count <= c.sign_count
-    if cloned and self.clones == "refuse" {
-      refuse("cloned", "the counter went from {c.sign_count} to {auth.sign_count}: another copy of this passkey may exist")?
+    if cloned and self.clones == RefuseClones {
+      refuse(Cloned, "the counter went from {c.sign_count} to {auth.sign_count}: another copy of this passkey may exist")?
     }
 
     // Step 24. A counter that went back stays at its highest.
@@ -528,7 +672,7 @@ type Site {
 
   // -------------------------------------------------- steps of both
 
-  private fn begin(self, purpose: String, user_id: String, allowed: List[String]) -> Session {
+  private fn begin(self, purpose: Purpose, user_id: String, allowed: List[String]) -> Session {
     Session(
       purpose: purpose,
       challenge: to_text(crypto.random_bytes(32)),
@@ -540,16 +684,16 @@ type Site {
     )
   }
 
-  private fn check_session(self, session: Session, purpose: String) -> ! {
+  private fn check_session(self, session: Session, purpose: Purpose) -> ! {
     if session.purpose != purpose {
-      refuse("session", "the session was made for something else than \"{purpose}\"")?
+      refuse(WrongSession, "the session was made for something else than \"{purpose}\"")?
     }
     // Never empty: an answer could then name an empty challenge.
     if session.challenge.len() < 22 {
-      refuse("session", "the session's challenge is shorter than 16 bytes")?
+      refuse(WrongSession, "the session's challenge is shorter than 16 bytes")?
     }
     if session.expires_ms != 0 and self.now() >= session.expires_ms {
-      refuse("expired", "the time to answer is over")?
+      refuse(Expired, "the time to answer is over")?
     }
   }
 
@@ -565,14 +709,14 @@ type Site {
   private fn check_client(self, data: Bytes, kind: String, session: Session) -> ! {
     let c = read_json(data.to_string() ?? "not UTF-8", "the client data")
     if as_string(c, "type") != kind {
-      refuse("type", "the answer is a \"{as_string(c, "type")}\", not a \"{kind}\"")?
+      refuse(WrongType, "the answer is a \"{as_string(c, "type")}\", not a \"{kind}\"")?
     }
     if not crypto.equal(as_string(c, "challenge").to_bytes(), session.challenge.to_bytes()) {
-      refuse("challenge", "the answer is for another challenge")?
+      refuse(WrongChallenge, "the answer is for another challenge")?
     }
     let origin = as_string(c, "origin")
     if not has(self.origins, origin) and not has(self.related, origin) {
-      refuse("origin", "the page \"{origin}\" isn't one of the site's")?
+      refuse(WrongOrigin, "the page \"{origin}\" isn't one of the site's")?
     }
 
     let inside = c.get("crossOrigin") ?? jsonvalue.bool(false)
@@ -581,74 +725,74 @@ type Site {
     }
     let top = c.get("topOrigin") ?? jsonvalue.Null
     if not self.cross_origin and ((inside.as_bool() ?? true) or not top.is_null()) {
-      refuse("cross_origin", "the page was inside another site's")?
+      refuse(InsideAnother, "the page was inside another site's")?
     }
     if not top.is_null() and not (inside.as_bool() ?? false) {
-      refuse("cross_origin", "the client data names an outer page, but says there's none")?
+      refuse(InsideAnother, "the client data names an outer page, but says there's none")?
     }
     if not top.is_null() and not has(self.top_origins, as_string(c, "topOrigin")) {
-      refuse("cross_origin", "the page was inside \"{as_string(c, "topOrigin")}\", which isn't one of top_origins")?
+      refuse(InsideAnother, "the page was inside \"{as_string(c, "topOrigin")}\", which isn't one of top_origins")?
     }
   }
 
   // Steps 14 to 17 (registering) and 15 to 19 (signing in).
   private fn check_auth(self, auth: AuthData, id: String, presence: Bool, session: Session) -> ! {
     if auth.rp_id_hash != crypto.sha256(id.to_bytes()) {
-      refuse("rp_id", "the answer is for another site than \"{id}\"")?
+      refuse(WrongSite, "the answer is for another site than \"{id}\"")?
     }
     if presence and auth.flags & UP == 0 {
-      refuse("flags", "no one touched the authenticator")?
+      refuse(WrongFlags, "no one touched the authenticator")?
     }
-    if session.user_verification == "required" and auth.flags & UV == 0 {
-      refuse("user_verification", "the authenticator didn't check who used it (PIN, fingerprint or face)")?
+    if session.user_verification == Required and auth.flags & UV == 0 {
+      refuse(NotVerified, "the authenticator didn't check who used it (PIN, fingerprint or face)")?
     }
     if auth.flags & BE == 0 and auth.flags & BS != 0 {
-      refuse("flags", "a passkey that is copied but can't be")?
+      refuse(WrongFlags, "a passkey that is copied but can't be")?
     }
   }
 
   private fn check_model(self, auth: AuthData, model: String) -> ! {
     if has(self.refused_models, model) or self.allowed_models.len() > 0 and not has(self.allowed_models, model) {
-      refuse("model", "the authenticator's model, {model}, isn't accepted")?
+      refuse(ModelRefused, "the authenticator's model, {model}, isn't accepted")?
     }
     if not self.allow_synced and auth.flags & BE != 0 {
-      refuse("synced", "a passkey that can be copied to other devices isn't accepted")?
+      refuse(SyncedRefused, "a passkey that can be copied to other devices isn't accepted")?
     }
   }
 
   // ------------------------------------------------ attestation (section 8)
 
-  private fn check_attestation(self, format: String, statement: cbor.Value, s: Signed) -> Proof! {
-    if not has(self.attestation_formats, format) {
-      refuse("attestation", "an attestation in the format \"{format}\", which isn't accepted")?
+  // The format with this name, when the site accepts it.
+  private fn accepted_format(self, name: String) -> Format! {
+    match Format.from(name) {
+      ok(f) -> {
+        if self.attestation_formats.contains(f) {
+          return f
+        }
+      }
+      err(_) -> {}
     }
-    if not statement.is_map() and format != "compound" {
+    Unauthorized("webauthn: an attestation in the format \"{name}\", which isn't accepted", {"reason": BadAttestation.text()})
+  }
+
+  private fn check_attestation(self, format: Format, statement: cbor.Value, s: Signed) -> Proof! {
+    if not statement.is_map() and format != Compound {
       bad("the attestation statement isn't a map")?
     }
-    if format == "none" {
-      if statement.len() != 0 {
-        refuse("attestation", "an attestation \"none\" that holds something")?
+    match format {
+      NoStatement -> {
+        if statement.len() != 0 {
+          refuse(BadAttestation, "an attestation \"none\" that holds something")?
+        }
+        Proof(NoProof, [], false, "there's no attestation")
       }
-      return Proof("none", [], false, "there's no attestation")
+      Compound -> self.check_compound(statement, s)?
+      Packed -> self.trust(check_packed(statement, s)?)
+      FidoU2f -> self.trust(check_u2f(statement, s)?)
+      Tpm -> self.trust(check_tpm(statement, s)?)
+      AndroidKey -> self.trust(check_android(statement, s, self.android_software)?)
+      Apple -> self.trust(check_apple(statement, s)?)
     }
-    if format == "compound" {
-      return self.check_compound(statement, s)
-    }
-
-    let proof = if format == "packed" {
-      check_packed(statement, s)?
-    } else if format == "fido-u2f" {
-      check_u2f(statement, s)?
-    } else if format == "tpm" {
-      check_tpm(statement, s)?
-    } else if format == "android-key" {
-      check_android(statement, s, self.android_software)?
-    } else if format == "apple" {
-      check_apple(statement, s)?
-    } else {
-      return Unauthorized("webauthn: an attestation in the unknown format \"{format}\"", {"reason": "attestation"})
-    }
-    self.trust(proof)
   }
 
   // Whether the attestation's certificate comes from an authority in
@@ -676,8 +820,8 @@ type Site {
     var all = true
     var why = ""
     for item in items {
-      let format = as_text(item.get("fmt"), "a statement's format")
-      if format == "compound" {
+      let format = self.accepted_format(as_text(item.get("fmt"), "a statement's format")?)
+      if format == Compound {
         bad("a compound attestation inside another")?
       }
       let p = self.check_attestation(format, item.get("attStmt") ?? cbor.Null, s)
@@ -686,13 +830,7 @@ type Site {
         why = p.why
       }
     }
-    Proof("compound", [], all, why)
-  }
-}
-
-private fn one_of(name: String, value: String, accepted: List[String]) -> ! {
-  if not has(accepted, value) {
-    wrong("{name} is \"{value}\", not one of {accepted.join(", ")}")?
+    Proof(Several, [], all, why)
   }
 }
 
@@ -758,6 +896,12 @@ type Ceremony {
   }
 }
 
+// The two ceremonies.
+enum Purpose {
+  Registering = "register"
+  SigningIn = "sign-in"
+}
+
 /*
   What the server remembers between the two steps, for one answer: delete
   it when the answer comes, whether it's good or not. It's plain data:
@@ -765,12 +909,12 @@ type Ceremony {
   it to the browser, or keep it in a cookie that isn't encrypted.
 */
 type Session {
-  purpose: String = ""
+  purpose: Purpose = Registering
   challenge: String = ""
   user_id: String = ""
   allowed: List[String] = []
-  algorithms: List[Int] = []
-  user_verification: String = "preferred"
+  algorithms: List[Algorithm] = []
+  user_verification: Need = Preferred
   expires_ms: Int = 0
 
   // Set it to true for a passkey made without asking, right after a sign-in
@@ -789,13 +933,15 @@ type Credential {
 
   // The public key, in COSE as the authenticator gave it.
   public_key: String
+
+  // Its algorithm's number: `webauthn.algorithm(c.algorithm)` is ES256...
   algorithm: Int = 0
   sign_count: Int = 0
 
-  // How to reach it ("usb", "nfc", "ble", "hybrid", "internal"), and where it
-  // is ("platform", "cross-platform", "" when unknown).
+  // How to reach it, in the browser's words, new ones too: they go back to
+  // it at each sign-in. `reached_by(webauthn.Usb)` looks for one.
   transports: List[String] = []
-  attachment: String = ""
+  attachment: Attachment = Anywhere
 
   // The authenticator's model, its aaguid. Unproven unless
   // `attestation_trusted`.
@@ -811,12 +957,31 @@ type Credential {
   // The browser says that it works without a user name.
   discoverable: Bool = false
 
-  // The attestation's format; its type: "none", "self", "basic", "attca"
-  // (TPM), "anonca" (Apple) or "compound"; whether an authority of
-  // `attestation_roots` signed it.
-  attestation: String = "none"
-  attestation_type: String = "none"
+  // The attestation's format, who signed it, and whether that's an authority
+  // of `attestation_roots`.
+  attestation: Format = NoStatement
+  attestation_type: ProofKind = NoProof
   attestation_trusted: Bool = false
+
+  fn reached_by(self, way: Transport) -> Bool {
+    self.transports.contains(way.text())
+  }
+}
+
+// The ways to reach an authenticator.
+enum Transport {
+  Usb = "usb"
+  Nfc = "nfc"
+
+  // Bluetooth.
+  Ble = "ble"
+  SmartCard = "smart-card"
+
+  // A phone, by its camera and Bluetooth.
+  Hybrid = "hybrid"
+
+  // The device itself.
+  Internal = "internal"
 }
 
 // A good sign-in.
@@ -828,13 +993,21 @@ type SignIn {
   // A PIN, a fingerprint or a face was checked this time.
   user_verified: Bool
 
-  // The counter didn't grow (only with `clones` "report").
+  // The counter didn't grow (only with `clones: ReportClones`).
   cloned: Bool
 
   // What extensions gave, from the browser (not signed) and from the
   // authenticator (signed).
   extensions: jsonvalue.Value
   authenticator_extensions: cbor.Value
+}
+
+private fn hint_texts(hints: List[Hint]) -> jsonvalue.Value {
+  var out: List[String] = []
+  for h in hints {
+    out.push(h.text())
+  }
+  jsonvalue.strings(out)
 }
 
 private fn descriptors(credentials: List[Credential]) -> jsonvalue.Value {
@@ -870,7 +1043,7 @@ type Answer {
   response: jsonvalue.Value
   extensions: jsonvalue.Value
   transports: List[String]
-  attachment: String
+  attachment: Attachment
 }
 
 /*
@@ -886,7 +1059,7 @@ fn credential_id(answer: String) -> String! {
 
 private fn read_json(text: String, what: String) -> jsonvalue.Value! {
   let v = jsonvalue.parse_with(text, jsonvalue.Options(duplicates: "error", max_depth: 32, allow_bom: true)) catch e {
-    return Invalid("webauthn: {what} isn't JSON ({e.message})", {"reason": "malformed"})
+    return Invalid("webauthn: {what} isn't JSON ({e.message})", {"reason": Malformed.text()})
   }
   if not v.is_object() {
     bad("{what} isn't a JSON object")?
@@ -899,14 +1072,14 @@ private fn as_string(v: jsonvalue.Value, key: String) -> String! {
   match (v.get(key) ?? jsonvalue.Null).as_string() {
     some(s) -> s
     none -> {
-      return Invalid("webauthn: \"{key}\" is missing, or isn't text", {"reason": "malformed"})
+      return Invalid("webauthn: \"{key}\" is missing, or isn't text", {"reason": Malformed.text()})
     }
   }
 }
 
 private fn text_bytes(v: jsonvalue.Value, key: String) -> Bytes! {
   from_text(as_string(v, key)?) catch e {
-    return Invalid("webauthn: \"{key}\" is missing, or isn't base64url", {"reason": "malformed"})
+    return Invalid("webauthn: \"{key}\" is missing, or isn't base64url", {"reason": Malformed.text()})
   }
 }
 
@@ -936,7 +1109,7 @@ private fn read_answer(text: String) -> Answer! {
     }
   }
   let attachment = (v.get("authenticatorAttachment") ?? jsonvalue.Null).as_string() ?? ""
-  let place = if has(["platform", "cross-platform"], attachment) { attachment } else { "" }
+  let place = Attachment.from(attachment) ?? Anywhere
   Answer(id, response, v.get("clientExtensionResults") ?? jsonvalue.empty_object(), transports, place)
 }
 
@@ -949,7 +1122,7 @@ private fn cbor_rules() -> cbor.Options {
 
 private fn read_cbor(data: Bytes, what: String) -> cbor.Value! {
   let v = cbor.decode_with(data, cbor_rules()) catch e {
-    return Invalid("webauthn: {what}: {e.message}", {"reason": "malformed"})
+    return Invalid("webauthn: {what}: {e.message}", {"reason": Malformed.text()})
   }
   if not v.is_map() {
     bad("{what} isn't a map")?
@@ -961,7 +1134,7 @@ private fn as_text(v: cbor.Value?, what: String) -> String! {
   match (v ?? cbor.Null).as_string() {
     some(s) -> s
     none -> {
-      return Invalid("webauthn: {what} is missing, or isn't text", {"reason": "malformed"})
+      return Invalid("webauthn: {what} is missing, or isn't text", {"reason": Malformed.text()})
     }
   }
 }
@@ -970,7 +1143,7 @@ private fn as_bytes(v: cbor.Value?, what: String) -> Bytes! {
   match (v ?? cbor.Null).as_bytes() {
     some(b) -> b
     none -> {
-      return Invalid("webauthn: {what} is missing, or isn't bytes", {"reason": "malformed"})
+      return Invalid("webauthn: {what} is missing, or isn't bytes", {"reason": Malformed.text()})
     }
   }
 }
@@ -979,7 +1152,7 @@ private fn as_number(v: cbor.Value?, what: String) -> Int! {
   match (v ?? cbor.Null).as_int() {
     some(n) -> n
     none -> {
-      return Invalid("webauthn: {what} is missing, or isn't a whole number", {"reason": "malformed"})
+      return Invalid("webauthn: {what} is missing, or isn't a whole number", {"reason": Malformed.text()})
     }
   }
 }
@@ -1037,7 +1210,7 @@ private fn read_auth_data(b: Bytes) -> AuthData! {
 // Where the CBOR map that starts at byte `at` ends.
 private fn next_map(b: Bytes, at: Int, what: String) -> Int! {
   let got = cbor.decode_first(b, at, cbor_rules()) catch e {
-    return Invalid("webauthn: {what}: {e.message}", {"reason": "malformed"})
+    return Invalid("webauthn: {what}: {e.message}", {"reason": Malformed.text()})
   }
   if not got.value.is_map() {
     bad("{what} isn't a map")?
@@ -1048,50 +1221,51 @@ private fn next_map(b: Bytes, at: Int, what: String) -> Int! {
 // ================================================================ keys (COSE, RFC 9053)
 
 type Key {
-  algorithm: Int
+  algorithm: Algorithm
   public: x509.PublicKey
 }
 
 private fn read_key(data: Bytes) -> Key! {
   let v = read_cbor(data, "the public key")
   let kind = as_number(v.get_int(1), "the key's type")
-  let algorithm = as_number(v.get_int(3), "the key's algorithm")
+  let number = as_number(v.get_int(3), "the key's algorithm")
+  let algorithm = match algorithm(number) {
+    some(a) -> a
+    none -> {
+      return Unauthorized("webauthn: a key of the kind {number}, which this package can't check", {"reason": UnusableAlgorithm.text()})
+    }
+  }
 
-  if algorithm == ES256 or algorithm == ESP256 {
-    if kind != 2 or as_number(v.get_int(-1), "the key's curve")? != 1 {
-      refuse("algorithm", "an ES256 key that isn't on the curve P-256")?
+  match algorithm {
+    ES256, ESP256 -> Key(algorithm, curve_key(v, kind, 1, "an ES256 key that isn't on the curve P-256", 32)?)
+    ES384, ESP384 -> Key(algorithm, curve_key(v, kind, 2, "an ES384 key that isn't on the curve P-384", 48)?)
+    ES512, ESP512 -> Key(algorithm, curve_key(v, kind, 3, "an ES512 key that isn't on the curve P-521", 66)?)
+    EdDSA, Ed25519 -> {
+      if kind != 1 or as_number(v.get_int(-1), "the key's curve")? != 6 {
+        refuse(UnusableAlgorithm, "an EdDSA key that isn't Ed25519")?
+      }
+      Key(algorithm, spki(["1.3.101.112"], as_bytes(v.get_int(-2), "the key's x")?)?)
     }
-    return Key(algorithm, ec_key(as_bytes(v.get_int(-2), "the key's x")?, as_bytes(v.get_int(-3), "the key's y")?, 32)?)
+    RS256, RS384, RS512, PS256, PS384, PS512 -> {
+      if kind != 3 {
+        refuse(UnusableAlgorithm, "an RSA algorithm with a key that isn't RSA")?
+      }
+      let key = rsa_key(as_bytes(v.get_int(-1), "the key's modulus")?, as_bytes(v.get_int(-2), "the key's exponent")?)
+      if key.bits < 2048 or key.bits > 8192 {
+        refuse(UnusableAlgorithm, "an RSA key of {key.bits} bits: 2048 to 8192 are accepted")?
+      }
+      Key(algorithm, key)
+    }
   }
-  if algorithm == ES384 or algorithm == ESP384 {
-    if kind != 2 or as_number(v.get_int(-1), "the key's curve")? != 2 {
-      refuse("algorithm", "an ES384 key that isn't on the curve P-384")?
-    }
-    return Key(algorithm, ec_key(as_bytes(v.get_int(-2), "the key's x")?, as_bytes(v.get_int(-3), "the key's y")?, 48)?)
+}
+
+// An elliptic key on the curve COSE calls `curve`, its x and y of `size`
+// bytes each.
+private fn curve_key(v: cbor.Value, kind: Int, curve: Int, otherwise: String, size: Int) -> x509.PublicKey! {
+  if kind != 2 or as_number(v.get_int(-1), "the key's curve")? != curve {
+    refuse(UnusableAlgorithm, otherwise)?
   }
-  if algorithm == ES512 or algorithm == ESP512 {
-    if kind != 2 or as_number(v.get_int(-1), "the key's curve")? != 3 {
-      refuse("algorithm", "an ES512 key that isn't on the curve P-521")?
-    }
-    return Key(algorithm, ec_key(as_bytes(v.get_int(-2), "the key's x")?, as_bytes(v.get_int(-3), "the key's y")?, 66)?)
-  }
-  if algorithm == EDDSA or algorithm == ED25519 {
-    if kind != 1 or as_number(v.get_int(-1), "the key's curve")? != 6 {
-      refuse("algorithm", "an EdDSA key that isn't Ed25519")?
-    }
-    return Key(algorithm, spki(["1.3.101.112"], as_bytes(v.get_int(-2), "the key's x")?)?)
-  }
-  if kind_of(algorithm) == "rsa" {
-    if kind != 3 {
-      refuse("algorithm", "an RSA algorithm with a key that isn't RSA")?
-    }
-    let key = rsa_key(as_bytes(v.get_int(-1), "the key's modulus")?, as_bytes(v.get_int(-2), "the key's exponent")?)
-    if key.bits < 2048 or key.bits > 8192 {
-      refuse("algorithm", "an RSA key of {key.bits} bits: 2048 to 8192 are accepted")?
-    }
-    return Key(algorithm, key)
-  }
-  Unauthorized("webauthn: a key of the kind {algorithm}, which this package can't check", {"reason": "algorithm"})
+  ec_key(as_bytes(v.get_int(-2), "the key's x")?, as_bytes(v.get_int(-3), "the key's y")?, size)
 }
 
 // Keys are built as certificates hold them, and read by x509: it checks
@@ -1118,7 +1292,7 @@ private fn spki(algorithm: List[String], key: Bytes) -> x509.PublicKey! {
     name = name + x509.write_der(0x05, nothing())
   }
   x509.public_key(x509.write_der(0x30, x509.write_der(0x30, name) + x509.write_der(0x03, byte(0) + key))) catch e {
-    return Invalid("webauthn: a public key that isn't one ({e.message})", {"reason": "malformed"})
+    return Invalid("webauthn: a public key that isn't one ({e.message})", {"reason": Malformed.text()})
   }
 }
 
@@ -1148,14 +1322,14 @@ type Signed {
 // What an attestation proves: its type, the certificates it came with, and
 // whether they were trusted.
 type Proof {
-  kind: String
+  kind: ProofKind
   chain: List[x509.Certificate]
   trusted: Bool
   why: String
 }
 
 private fn not_proven(what: String) -> ! {
-  refuse("attestation", "the attestation doesn't hold: {what}")
+  refuse(BadAttestation, "the attestation doesn't hold: {what}")
 }
 
 // The certificates of a statement, the authenticator's first.
@@ -1172,16 +1346,17 @@ private fn read_chain(statement: cbor.Value) -> List[x509.Certificate]! {
 }
 
 // A signature by a certificate's key, whose kind must be the algorithm's.
-private fn check_cert_signature(c: x509.Certificate, algorithm: Int, data: Bytes, signature: Bytes) -> ! {
-  let kind = kind_of(algorithm)
-  if kind == "" {
-    refuse("algorithm", "an attestation signed with the algorithm {algorithm}, which this package can't check")?
-  }
-  if c.public_key.kind != kind {
-    not_proven("its certificate has another kind of key")?
-  }
-  if not signs(c.public_key, algorithm, data, signature) {
-    not_proven("the signature isn't valid")?
+private fn check_cert_signature(c: x509.Certificate, number: Int, data: Bytes, signature: Bytes) -> ! {
+  match algorithm(number) {
+    some(a) -> {
+      if c.public_key.kind != way_of(a).kind {
+        not_proven("its certificate has another kind of key")?
+      }
+      if not signs(c.public_key, a, data, signature) {
+        not_proven("the signature isn't valid")?
+      }
+    }
+    none -> refuse(UnusableAlgorithm, "an attestation signed with the algorithm {number}, which this package can't check")?
   }
 }
 
@@ -1208,13 +1383,13 @@ private fn check_packed(statement: cbor.Value, s: Signed) -> Proof! {
 
   // Signed by the passkey itself.
   if not statement.has("x5c") {
-    if algorithm != s.key.algorithm {
+    if algorithm != s.key.algorithm.number() {
       not_proven("its algorithm isn't the passkey's")?
     }
-    if not signs(s.key.public, algorithm, s.data(), signature) {
+    if not signs(s.key.public, s.key.algorithm, s.data(), signature) {
       not_proven("the signature isn't valid")?
     }
-    return Proof("self", [], false, "")
+    return Proof(SelfSigned, [], false, "")
   }
 
   let chain = read_chain(statement)
@@ -1233,7 +1408,7 @@ private fn check_packed(statement: cbor.Value, s: Signed) -> Proof! {
     not_proven("its certificate is an authority's")?
   }
   check_cert_model(c, s.auth.aaguid)?
-  Proof("basic", chain, false, "")
+  Proof(Maker, chain, false, "")
 }
 
 // Section 8.6: security keys older than WebAuthn.
@@ -1246,8 +1421,8 @@ private fn check_u2f(statement: cbor.Value, s: Signed) -> Proof! {
     not_proven("U2F keys are P-256")?
   }
   let data = byte(0) + s.auth.rp_id_hash + s.hash + s.auth.credential_id + s.key.public.key
-  check_cert_signature(chain[0], ES256, data, as_bytes(statement.get("sig"), "the attestation's signature")?)?
-  Proof("basic", chain, false, "")
+  check_cert_signature(chain[0], ES256.number(), data, as_bytes(statement.get("sig"), "the attestation's signature")?)?
+  Proof(Maker, chain, false, "")
 }
 
 // Section 8.8. The proof is the certificate itself, which holds the hash.
@@ -1262,7 +1437,7 @@ private fn check_apple(statement: cbor.Value, s: Signed) -> Proof! {
   if not c.public_key.same(s.key.public) {
     not_proven("Apple's certificate is for another key")?
   }
-  Proof("anonca", chain, false, "")
+  Proof(AnonymousAuthority, chain, false, "")
 }
 
 // ---------------------------------------------------------------- Android (section 8.4)
@@ -1298,7 +1473,7 @@ private fn check_android(statement: cbor.Value, s: Signed, software: Bool) -> Pr
   if not (hard.signs or software and soft.signs) {
     not_proven("the key isn't for signing")?
   }
-  Proof("basic", chain, false, "")
+  Proof(Maker, chain, false, "")
 }
 
 type KeyRules {
@@ -1336,7 +1511,7 @@ private fn key_rules(d: x509.Der) -> KeyRules! {
   Reads the TPM's structures: numbers are big-endian, sizes come first. Past
   the end everything is empty; `finish` then fails, so always call it.
 */
-type Tpm {
+type TpmReader {
   data: Bytes
   at: Int = 0
   n: Int = 0
@@ -1386,12 +1561,12 @@ private fn check_tpm(statement: cbor.Value, s: Signed) -> Proof! {
   check_tpm_info(info, area, crypto.sha256(s.data()))?
   check_tpm_cert(chain[0])?
   check_cert_model(chain[0], s.auth.aaguid)?
-  Proof("attca", chain, false, "")
+  Proof(TpmAuthority, chain, false, "")
 }
 
 // The key in a TPMT_PUBLIC.
 private fn tpm_key(area: Bytes) -> x509.PublicKey! {
-  var t = Tpm(data: area)
+  var t = TpmReader(data: area)
   t.take(2)
   let kind = t.n
 
@@ -1443,7 +1618,7 @@ private fn tpm_key(area: Bytes) -> x509.PublicKey! {
 
 // A TPMS_ATTEST: that this TPM holds the key `area`, for the data `hash`.
 private fn check_tpm_info(info: Bytes, area: Bytes, hash: Bytes) -> ! {
-  var t = Tpm(data: info)
+  var t = TpmReader(data: info)
   t.take(4)
   if t.n != 0xFF544347 {
     not_proven("it wasn't made by a TPM")?

@@ -28,7 +28,7 @@ type Maker {
 private fn maker() -> Maker! {
   let root_key = x509.generate_p256()
   let root = x509.self_signed(x509.ca_template("Laval Keys Root", 3650)?, root_key)
-  var site = webauthn.Site(id: "shop.example", name: "Shop", origins: ["https://shop.example"], attestation: "direct")
+  var site = webauthn.Site(id: "shop.example", name: "Shop", origins: ["https://shop.example"], attestation: webauthn.Direct)
   site.attestation_roots = [root]
   Maker(root, root_key, x509.generate_p256()?, x509.generate_p256()?, site)
 }
@@ -83,9 +83,9 @@ private fn outcome(m: Maker, format: String, statement: cbor.Value) -> String! {
   let id = webauthn.to_text(bytes([1, 2]))
   let response = jsonvalue.object().string("clientDataJSON", webauthn.to_text(client())).string("attestationObject", webauthn.to_text(object.encode())).done()
   let text = jsonvalue.object().string("id", id).string("type", "public-key").value("response", response).done().encode()
-  let session = webauthn.Session(purpose: "register", challenge: challenge(), algorithms: [-7])
+  let session = webauthn.Session(purpose: webauthn.Registering, challenge: challenge(), algorithms: [webauthn.ES256])
   match m.site.finish_registration(session, text) {
-    ok(c) -> "{c.attestation_type} {c.attestation_trusted}"
+    ok(c) -> "{c.attestation_type.text()} {c.attestation_trusted}"
     err(e) -> e.fields["reason"] ?? e.message
   }
 }
@@ -168,8 +168,7 @@ fn test_formats() -> ! {
   assert_eq(outcome(m, "none", cbor.map().int("a", 1).done())?, "attestation")
   assert_eq(outcome(m, "Packed", cbor.empty_map())?, "attestation")
   assert_eq(outcome(m, "android-safetynet", cbor.empty_map())?, "attestation")
-  m.site.attestation_formats = ["android-safetynet"]
-  assert_eq(outcome(m, "android-safetynet", cbor.empty_map())?, "attestation")
+  m.site.attestation_formats = [webauthn.Packed]
   assert_eq(outcome(m, "none", cbor.empty_map())?, "attestation")
 }
 
@@ -201,7 +200,7 @@ fn test_u2f_with_another_kind_of_passkey() -> ! {
   let object = cbor.map().string("fmt", "fido-u2f").value("attStmt", u2f(m, 0)?).bytes("authData", auth).done()
   let response = jsonvalue.object().string("clientDataJSON", webauthn.to_text(client())).string("attestationObject", webauthn.to_text(object.encode())).done()
   let text = jsonvalue.object().string("id", "AQI").string("type", "public-key").value("response", response).done().encode()
-  match m.site.finish_registration(webauthn.Session(purpose: "register", challenge: challenge(), algorithms: [-8]), text) {
+  match m.site.finish_registration(webauthn.Session(purpose: webauthn.Registering, challenge: challenge(), algorithms: [webauthn.EdDSA]), text) {
     ok(_) -> assert(false, "accepted")
     err(e) -> assert(e.message.contains("U2F keys are P-256"), e.message)
   }
