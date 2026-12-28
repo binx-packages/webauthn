@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes testdata/spec.txt from the test vectors of the specification's source:
+"""Writes tests/data/spec.txt from the test vectors of the specification's source:
 
   https://raw.githubusercontent.com/w3c/webauthn/main/index.bs
 
@@ -9,7 +9,7 @@ import os
 import re
 import sys
 
-OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "testdata", "spec.txt")
+OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests/data", "spec.txt")
 text = open(sys.argv[1], encoding="utf-8").read()
 text = text[text.index("{#sctn-test-vectors-attestation-root-cert}"):text.index("<!-- END GENERATED CONTENT: Use test-vectors/webauthn-test-vectors.py -->")]
 

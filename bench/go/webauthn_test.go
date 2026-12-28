@@ -27,7 +27,7 @@ func text(h string) string {
 }
 
 func example(name string) []string {
-	b, err := os.ReadFile("../../testdata/spec.txt")
+	b, err := os.ReadFile("../../tests/data/spec.txt")
 	if err != nil {
 		panic(err)
 	}

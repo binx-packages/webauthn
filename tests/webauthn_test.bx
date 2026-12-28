@@ -234,7 +234,7 @@ private fn key_for(algorithm: Int) -> x509.PrivateKey! {
   if algorithm == webauthn.ES512 or algorithm == webauthn.ESP512 {
     return x509.generate_p521()
   }
-  x509.private_key_pem(fs.read("testdata/rsa.pem"))
+  x509.private_key_pem(fs.read("tests/data/rsa.pem"))
 }
 
 fn test_every_algorithm() -> ! {

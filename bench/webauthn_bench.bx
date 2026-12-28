@@ -1,6 +1,6 @@
 /*
   webauthn_bench.bx: benchmarks (binx bench). The same work as go-webauthn
-  in bench/go, on the specification's examples (testdata/spec.txt).
+  in bench/go, on the specification's examples (tests/data/spec.txt).
   README.md has the numbers.
 */
 
@@ -30,7 +30,7 @@ private fn site() -> webauthn.Site {
 
 // The example `name` of the specification, in its parts.
 private fn example(name: String) -> List[String] {
-  for line in (fs.read("testdata/spec.txt") catch "").split("\n") {
+  for line in (fs.read("tests/data/spec.txt") catch "").split("\n") {
     if line.starts_with("case {name}|") {
       return line.split("|")
     }

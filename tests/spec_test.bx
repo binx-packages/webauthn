@@ -1,6 +1,6 @@
 /*
   spec_test.bx: the test vectors of the specification (section 16), read
-  from testdata/spec.txt, which tools/make_testdata.py writes.
+  from tests/data/spec.txt, which tools/make_testdata.py writes.
 */
 
 import fs
@@ -63,7 +63,7 @@ private fn expected(name: String) -> String {
 fn test_every_example() -> ! {
   var root = x509.Certificate()
   var count = 0
-  for line in fs.read("testdata/spec.txt").trim().split("\n") {
+  for line in fs.read("tests/data/spec.txt").trim().split("\n") {
     if line.starts_with("root ") {
       root = x509.parse(unhex(line.slice(5, line.len())))
       continue
@@ -98,7 +98,7 @@ fn test_every_example() -> ! {
 fn test_changed_attestations() -> ! {
   var root = x509.Certificate()
   var accepted = 0
-  for line in fs.read("testdata/spec.txt").trim().split("\n") {
+  for line in fs.read("tests/data/spec.txt").trim().split("\n") {
     if line.starts_with("root ") {
       root = x509.parse(unhex(line.slice(5, line.len())))
       continue
