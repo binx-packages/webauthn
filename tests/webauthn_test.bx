@@ -57,16 +57,16 @@ private fn four(n: Int) -> Bytes {
 }
 
 private fn cose_key(key: x509.PublicKey, algorithm: Int) -> Bytes! {
-  if key.kind == "p256" {
+  if key.kind == x509.P256 {
     return cbor.map().int_at(1, 2).int_at(3, algorithm).int_at(-1, 1).bytes_at(-2, key.key.slice(1, 33)).bytes_at(-3, key.key.slice(33, 65)).done().encode()
   }
-  if key.kind == "p384" {
+  if key.kind == x509.P384 {
     return cbor.map().int_at(1, 2).int_at(3, algorithm).int_at(-1, 2).bytes_at(-2, key.key.slice(1, 49)).bytes_at(-3, key.key.slice(49, 97)).done().encode()
   }
-  if key.kind == "p521" {
+  if key.kind == x509.P521 {
     return cbor.map().int_at(1, 2).int_at(3, algorithm).int_at(-1, 3).bytes_at(-2, key.key.slice(1, 67)).bytes_at(-3, key.key.slice(67, 133)).done().encode()
   }
-  if key.kind == "ed25519" {
+  if key.kind == x509.Ed25519 {
     return cbor.map().int_at(1, 1).int_at(3, algorithm).int_at(-1, 6).bytes_at(-2, key.key).done().encode()
   }
   let numbers = x509.der_items(x509.der(key.key)?.content)

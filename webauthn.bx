@@ -102,23 +102,23 @@ let AAGUID_OID = "1.3.6.1.4.1.45724.1.1.4"
 
 // How each algorithm signs: the kind of key, the hash, and RSA's padding.
 type Way {
-  kind: String
+  kind: x509.KeyKind
   hash: crypto.Hash
   pss: Bool
 }
 
 private fn way_of(algorithm: Algorithm) -> Way {
   match algorithm {
-    ES256, ESP256 -> Way("p256", crypto.Sha256, false)
-    ES384, ESP384 -> Way("p384", crypto.Sha384, false)
-    ES512, ESP512 -> Way("p521", crypto.Sha512, false)
-    EdDSA, Ed25519 -> Way("ed25519", crypto.Sha256, false)
-    RS256 -> Way("rsa", crypto.Sha256, false)
-    RS384 -> Way("rsa", crypto.Sha384, false)
-    RS512 -> Way("rsa", crypto.Sha512, false)
-    PS256 -> Way("rsa", crypto.Sha256, true)
-    PS384 -> Way("rsa", crypto.Sha384, true)
-    PS512 -> Way("rsa", crypto.Sha512, true)
+    ES256, ESP256 -> Way(x509.P256, crypto.Sha256, false)
+    ES384, ESP384 -> Way(x509.P384, crypto.Sha384, false)
+    ES512, ESP512 -> Way(x509.P521, crypto.Sha512, false)
+    EdDSA, Ed25519 -> Way(x509.Ed25519, crypto.Sha256, false)
+    RS256 -> Way(x509.Rsa, crypto.Sha256, false)
+    RS384 -> Way(x509.Rsa, crypto.Sha384, false)
+    RS512 -> Way(x509.Rsa, crypto.Sha512, false)
+    PS256 -> Way(x509.Rsa, crypto.Sha256, true)
+    PS384 -> Way(x509.Rsa, crypto.Sha384, true)
+    PS512 -> Way(x509.Rsa, crypto.Sha512, true)
   }
 }
 
@@ -803,7 +803,7 @@ type Site {
       p.why = "it's only signed by itself"
       return p
     }
-    let check = x509.Check(roots: self.attestation_roots, intermediates: p.chain, usage: "any", at: self.now() / 1000)
+    let check = x509.Check(roots: self.attestation_roots, intermediates: p.chain, usage: x509.AnyUsage, at: self.now() / 1000)
     match x509.verify(p.chain[0], check) {
       ok(_) -> p.trusted = true
       err(e) -> p.why = e.message
@@ -1398,10 +1398,10 @@ private fn check_packed(statement: cbor.Value, s: Signed) -> Proof! {
 
   // Section 8.2.1.
   let subject = c.subject
-  if c.version != 3 or subject.get("C").len() != 2 or subject.get("O") == "" or subject.get("CN") == "" {
+  if c.version != 3 or subject.get(x509.Country).len() != 2 or subject.get(x509.Organization) == "" or subject.get(x509.CommonName) == "" {
     not_proven("its certificate doesn't name the maker, or isn't of version 3")?
   }
-  if subject.get("OU") != "Authenticator Attestation" {
+  if subject.get(x509.OrganizationalUnit) != "Authenticator Attestation" {
     not_proven("its certificate isn't an authenticator's")?
   }
   if c.ca {
@@ -1417,7 +1417,7 @@ private fn check_u2f(statement: cbor.Value, s: Signed) -> Proof! {
   if chain.len() != 1 {
     bad("a U2F attestation holds one certificate")?
   }
-  if s.key.public.kind != "p256" {
+  if s.key.public.kind != x509.P256 {
     not_proven("U2F keys are P-256")?
   }
   let data = byte(0) + s.auth.rp_id_hash + s.hash + s.auth.credential_id + s.key.public.key
@@ -1648,7 +1648,7 @@ private fn check_tpm_cert(c: x509.Certificate) -> ! {
   if c.version != 3 or not c.subject.is_empty() or c.ca or not c.has_basic_constraints {
     not_proven("the TPM's certificate isn't of the form it must have")?
   }
-  if not has(c.usages, "2.23.133.8.3") {
+  if not c.usages.contains(x509.OtherUsage("2.23.133.8.3")) {
     not_proven("the TPM's certificate isn't for attestation")?
   }
 
@@ -1656,7 +1656,7 @@ private fn check_tpm_cert(c: x509.Certificate) -> ! {
   var found = 0
   for name in c.directory_names {
     for oid in ["2.23.133.2.1", "2.23.133.2.2", "2.23.133.2.3"] {
-      if name.get(oid) != "" {
+      if name.get(x509.OtherField(oid)) != "" {
         found += 1
       }
     }

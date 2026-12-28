@@ -35,7 +35,7 @@ private fn maker() -> Maker! {
 
 private fn template() -> x509.Template! {
   x509.Template(
-    subject: x509.name([["C", "CA"], ["O", "Laval Keys"], ["OU", "Authenticator Attestation"], ["CN", "Laval Key 5"]])?,
+    subject: x509.name([x509.Part(x509.Country, "CA"), x509.Part(x509.Organization, "Laval Keys"), x509.Part(x509.OrganizationalUnit, "Authenticator Attestation"), x509.Part(x509.CommonName, "Laval Key 5")])?,
     extensions: [model_extension(MODEL.to_bytes(), false)]
   )
 }
@@ -128,10 +128,10 @@ fn test_packed() -> ! {
 fn test_packed_certificates() -> ! {
   let m = maker()
   for name in [
-    [["O", "Laval Keys"], ["OU", "Authenticator Attestation"], ["CN", "x"]],
-    [["C", "CA"], ["OU", "Authenticator Attestation"], ["CN", "x"]],
-    [["C", "CA"], ["O", "Laval Keys"], ["OU", "Attestation"], ["CN", "x"]],
-    [["C", "CA"], ["O", "Laval Keys"], ["OU", "Authenticator Attestation"]]
+    [x509.Part(x509.Organization, "Laval Keys"), x509.Part(x509.OrganizationalUnit, "Authenticator Attestation"), x509.Part(x509.CommonName, "x")],
+    [x509.Part(x509.Country, "CA"), x509.Part(x509.OrganizationalUnit, "Authenticator Attestation"), x509.Part(x509.CommonName, "x")],
+    [x509.Part(x509.Country, "CA"), x509.Part(x509.Organization, "Laval Keys"), x509.Part(x509.OrganizationalUnit, "Attestation"), x509.Part(x509.CommonName, "x")],
+    [x509.Part(x509.Country, "CA"), x509.Part(x509.Organization, "Laval Keys"), x509.Part(x509.OrganizationalUnit, "Authenticator Attestation")]
   ] {
     var t = template()
     t.subject = x509.name(name)
@@ -141,7 +141,7 @@ fn test_packed_certificates() -> ! {
   // An authority's, another model's, or a model that isn't one.
   var t = template()
   t.ca = true
-  t.key_usages = ["keyCertSign"]
+  t.key_usages = [x509.KeyCertSign]
   assert_eq(outcome(m, "packed", packed(m, t)?)?, "attestation")
   for e in [model_extension("another model 16".to_bytes(), false), model_extension(MODEL.to_bytes(), true), x509.Extension(webauthn.AAGUID_OID, false, x509.write_der(0x0C, MODEL.to_bytes()))] {
     t = template()
@@ -341,9 +341,9 @@ private fn attest(head: Bytes, hash: Bytes, name: Bytes) -> Bytes {
 }
 
 private fn tpm_template() -> x509.Template! {
-  let device = x509.name([["2.23.133.2.1", "id:4C415641"], ["2.23.133.2.2", "Laval TPM"], ["2.23.133.2.3", "id:01"]])
+  let device = x509.name([x509.Part(x509.OtherField("2.23.133.2.1"), "id:4C415641"), x509.Part(x509.OtherField("2.23.133.2.2"), "Laval TPM"), x509.Part(x509.OtherField("2.23.133.2.3"), "id:01")])
   x509.Template(
-    usages: ["2.23.133.8.3"],
+    usages: [x509.OtherUsage("2.23.133.8.3")],
     extensions: [x509.Extension("2.5.29.17", true, x509.write_der(0x30, x509.write_der(0xA4, device.raw)))]
   )
 }
@@ -443,16 +443,16 @@ fn test_tpm_certificates() -> ! {
   let good = tpm_template()
 
   var t = good
-  t.subject = x509.name([["CN", "x"]])
+  t.subject = x509.name([x509.Part(x509.CommonName, "x")])
   assert_eq(outcome(m, "tpm", tpm(m, t, fact, public)?)?, "attestation")
   t = good
-  t.usages = ["server"]
+  t.usages = [x509.Server]
   assert_eq(outcome(m, "tpm", tpm(m, t, fact, public)?)?, "attestation")
   t = good
   t.extensions.push(model_extension("another model 16".to_bytes(), false))
   assert_eq(outcome(m, "tpm", tpm(m, t, fact, public)?)?, "attestation")
   t = good
-  let device = x509.name([["2.23.133.2.1", "id:4C415641"], ["2.23.133.2.2", "Laval TPM"]])
+  let device = x509.name([x509.Part(x509.OtherField("2.23.133.2.1"), "id:4C415641"), x509.Part(x509.OtherField("2.23.133.2.2"), "Laval TPM")])
   t.extensions = [x509.Extension("2.5.29.17", true, x509.write_der(0x30, x509.write_der(0xA4, device.raw)))]
   assert_eq(outcome(m, "tpm", tpm(m, t, fact, public)?)?, "attestation")
 }
