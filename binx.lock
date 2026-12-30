@@ -12,9 +12,9 @@
       "sha256": "b19b9571169137d6d3aaee1817cfb4bc69737077f66f08b11d31973700128f0d"
     },
     "github.com/binx-packages/x509": {
-      "version": "v0.2.0",
-      "commit": "5cbc7f871a2f2219facf847797e2b43edcf0a18f",
-      "sha256": "ec3ab89b1c4fdd0e68daa7c7ccf899c71f4cf9717b7ea957aaf98c1c9755c581"
+      "version": "v0.2.2",
+      "commit": "ef39c5d765bee1aad196aabaff2a5aa00a2890aa",
+      "sha256": "6754a3cecf8bfa0c7fc35aff2e76d920a7d9981abba921487e723e91399ed8a4"
     }
   }
 }

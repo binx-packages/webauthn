@@ -4,6 +4,6 @@
   "dependencies": {
     "cbor": "github.com/binx-packages/cbor@0.1.0",
     "jsonvalue": "github.com/binx-packages/jsonvalue@0.1.0",
-    "x509": "github.com/binx-packages/x509@0.2.0"
+    "x509": "github.com/binx-packages/x509@0.2.2"
   }
 }
